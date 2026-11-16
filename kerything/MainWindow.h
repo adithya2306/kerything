@@ -230,6 +230,7 @@ private:
     void setMatchCaseEnabled(bool enabled);
     void setMatchWholeWordEnabled(bool enabled);
     void setRegexEnabled(bool enabled);
+    void setSkipHiddenEnabled(bool enabled); // LOCAL PATCH (skip hidden)
     void resetSearchStateAndFocus();
     void openNewWindowFromThisWindow();
     [[nodiscard]] Qt::SortOrder initialSortOrderForColumn(int column) const;
@@ -265,6 +266,7 @@ private:
     QAction* matchCaseAct_ = nullptr;
     QAction* matchWholeWordAct_ = nullptr;
     QAction* regexAct_ = nullptr;
+    QAction* skipHiddenAct_ = nullptr; // LOCAL PATCH (skip hidden)
     QAction* togglePreviewAct_ = nullptr;
     QAction* sortByNameAct_ = nullptr;
     QAction* sortByPathAct_ = nullptr;
@@ -286,6 +288,7 @@ private:
     bool matchCaseEnabled_ = false;
     bool matchWholeWordEnabled_ = false;
     bool regexEnabled_ = false;
+    bool skipHiddenEnabled_ = false; // LOCAL PATCH (skip hidden)
     int lastSortSection_ = 0;
 
     int hoveredRow_ = -1;

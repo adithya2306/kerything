@@ -12,6 +12,7 @@
 #include <limits>
 #include <numeric>
 #include <utility>
+#include <unordered_map>
 #include <unistd.h>
 
 #if defined(__GLIBC__)
@@ -9438,4 +9439,68 @@ void IndexController::buildExtensionIndexByRequestId(quint32 requestId) {
 
     DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
     deviceIndex.buildExtensionIndex();
+}
+// LOCAL PATCH (skip hidden): see IndexController.h
+void IndexController::removeHiddenRecords(std::vector<RecordHandle>& handles) const
+{
+    if (handles.empty()) {
+        return;
+    }
+
+    std::shared_lock lock(indexMutex_);
+
+    // Per-device memo of recordIdx -> "this record or an ancestor is hidden",
+    // so shared parent directories are only resolved once per search.
+    std::unordered_map<uint16_t, std::unordered_map<uint32_t, bool>> memoByIndex;
+    std::vector<uint32_t> chain;
+
+    auto isHidden = [&](const DeviceIndex& dev,
+                        std::unordered_map<uint32_t, bool>& memo,
+                        uint32_t recordIdx) -> bool {
+        chain.clear();
+        bool hidden = false;
+        uint32_t current = recordIdx;
+        const std::size_t recordCount = dev.fileRecords.size();
+        std::size_t steps = 0;
+
+        while (current != 0xFFFFFFFF && current < recordCount && steps++ < 4096) {
+            if (const auto it = memo.find(current); it != memo.end()) {
+                hidden = it->second;
+                break;
+            }
+
+            chain.push_back(current);
+
+            const auto& r = dev.fileRecords[current];
+            if (r.nameLen > 0 &&
+                static_cast<std::size_t>(r.nameOffset) + r.nameLen <= dev.stringPool.size()) {
+                const std::string_view name(&dev.stringPool[r.nameOffset], r.nameLen);
+                if (name.front() == '.' && name != "." && name != "..") {
+                    hidden = true;
+                    break;
+                }
+            }
+
+            const uint32_t next = r.parentRecordIdx;
+            if (next == current) {
+                break;
+            }
+            current = next;
+        }
+
+        for (const uint32_t idx : chain) {
+            memo[idx] = hidden;
+        }
+        return hidden;
+    };
+
+    std::erase_if(handles, [&](const RecordHandle& h) {
+        const DeviceIndex* dev = deviceIndexUnlocked(h.indexId);
+        if (!dev || !dev->isReady ||
+            static_cast<uint8_t>(dev->generation) != h.generation ||
+            h.recordIdx >= dev->fileRecords.size()) {
+            return false;
+        }
+        return isHidden(*dev, memoByIndex[h.indexId], h.recordIdx);
+    });
 }

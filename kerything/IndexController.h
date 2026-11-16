@@ -2589,6 +2589,12 @@ public:
      */
     [[nodiscard]] std::size_t maxSearchResultCount() const;
 
+    /**
+     * @brief LOCAL PATCH (skip hidden): removes results whose own name, or the
+     * name of any parent directory, starts with '.'.
+     */
+    void removeHiddenRecords(std::vector<RecordHandle>& handles) const;
+
 Q_SIGNALS:
     void deviceRemoved(quint64 indexId);
 

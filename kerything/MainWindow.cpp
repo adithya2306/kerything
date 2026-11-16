@@ -30,6 +30,7 @@
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QSet>
+#include <QSettings>
 #include <QShortcut>
 #include <QSplitter>
 #include <QActionGroup>
@@ -1208,6 +1209,23 @@ MainWindow::MainWindow(
     connect(regexAct_, &QAction::toggled, this, &MainWindow::setRegexEnabled);
     addAction(regexAct_);
 
+    // LOCAL PATCH (skip hidden): Skip Hidden Files (persisted)
+    skipHiddenEnabled_ = QSettings(QStringLiteral("Reikooters"), QStringLiteral("Kerything"))
+        .value(QStringLiteral("search/skipHidden"), false).toBool();
+    skipHiddenAct_ = new QAction(
+        QIcon::fromTheme(QStringLiteral("view-hidden")),
+        QStringLiteral("Skip Hidden Files"),
+        this
+    );
+    skipHiddenAct_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
+    skipHiddenAct_->setCheckable(true);
+    skipHiddenAct_->setChecked(skipHiddenEnabled_);
+    skipHiddenAct_->setStatusTip(
+        QStringLiteral("Hide files and folders whose name, or any parent folder's name, starts with a dot")
+    );
+    connect(skipHiddenAct_, &QAction::toggled, this, &MainWindow::setSkipHiddenEnabled);
+    addAction(skipHiddenAct_);
+
     // Enter: Open
     auto *openAct = new QAction(QIcon::fromTheme("system-run"), "Open", this);
     openAct->setShortcuts({
@@ -1410,6 +1428,8 @@ MainWindow::MainWindow(
     searchMenu_->addAction(matchCaseAct_);
     searchMenu_->addAction(matchWholeWordAct_);
     searchMenu_->addAction(regexAct_);
+    searchMenu_->addSeparator();
+    searchMenu_->addAction(skipHiddenAct_); // LOCAL PATCH (skip hidden)
     searchMenu_->addSeparator();
     searchMenu_->addAction(resetSearchAct);
     updateSearchMenuTitle();
@@ -1717,6 +1737,11 @@ void MainWindow::updateSearch(const QString &text) {
                 .useRegex = false
             }
         );
+    }
+
+    // LOCAL PATCH (skip hidden)
+    if (skipHiddenEnabled_) {
+        controller_->indexController()->removeHiddenRecords(results);
     }
 
     auto end1 = std::chrono::steady_clock::now();
@@ -2584,6 +2609,10 @@ void MainWindow::updateSearchMenuTitle()
         activeOptions << QStringLiteral("Regex");
     }
 
+    if (skipHiddenEnabled_) { // LOCAL PATCH (skip hidden)
+        activeOptions << QStringLiteral("Skip Hidden Files");
+    }
+
     if (activeOptions.isEmpty()) {
         searchMenu_->setTitle(QStringLiteral("Search"));
         searchMenu_->menuAction()->setToolTip(QString());
@@ -3042,6 +3071,26 @@ void MainWindow::setMatchCaseEnabled(bool enabled)
     }
 
     updateSearchOptionChips();
+    updateSearchMenuTitle();
+    updateSearch(searchLine_ ? searchLine_->text() : QString());
+}
+
+// LOCAL PATCH (skip hidden)
+void MainWindow::setSkipHiddenEnabled(bool enabled)
+{
+    if (skipHiddenEnabled_ == enabled) {
+        return;
+    }
+
+    skipHiddenEnabled_ = enabled;
+    QSettings(QStringLiteral("Reikooters"), QStringLiteral("Kerything"))
+        .setValue(QStringLiteral("search/skipHidden"), enabled);
+
+    if (skipHiddenAct_ && skipHiddenAct_->isChecked() != enabled) {
+        const QSignalBlocker blocker(skipHiddenAct_);
+        skipHiddenAct_->setChecked(enabled);
+    }
+
     updateSearchMenuTitle();
     updateSearch(searchLine_ ? searchLine_->text() : QString());
 }
