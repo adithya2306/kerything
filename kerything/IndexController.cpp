@@ -4,6 +4,7 @@
 #include "IndexController.h"
 
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <shared_mutex>
 #include <mutex>
@@ -41,6 +42,20 @@ namespace {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - start
         ).count();
+    }
+
+    /*
+     * Reserving exactly the required size would copy the whole vector on every
+     * live-update batch, so leave some room for the following ones.
+     */
+    template<typename T>
+    void reserveForAppend(std::vector<T>& vector, std::size_t additional)
+    {
+        const std::size_t required = vector.size() + additional;
+
+        if (required > vector.capacity()) {
+            vector.reserve(std::max(required, vector.size() + vector.size() / 32));
+        }
     }
 
     class PhaseTimer {
@@ -4090,50 +4105,30 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
             }
         }
 
-        targetIndex->fileRecords.reserve(
-            targetIndex->fileRecords.size() + pendingUpserts.size()
-        );
+        reserveForAppend(targetIndex->fileRecords, pendingUpserts.size());
 
         targetIndex->reserveDeletedRecordBitsForRecordCount(
             targetIndex->fileRecords.size() + pendingUpserts.size()
         );
 
-        targetIndex->stringPool.reserve(
-            targetIndex->stringPool.size() + stringBytesToAppend
-        );
+        reserveForAppend(targetIndex->stringPool, stringBytesToAppend);
 
-        targetIndex->lowercaseStringPool.reserve(
-            targetIndex->lowercaseStringPool.size() + lowercaseStringBytesToAppend
-        );
+        reserveForAppend(targetIndex->lowercaseStringPool, lowercaseStringBytesToAppend);
 
-        targetIndex->lowercaseNameOffsetByRecord.reserve(
-            targetIndex->lowercaseNameOffsetByRecord.size() + pendingUpserts.size()
-        );
+        reserveForAppend(targetIndex->lowercaseNameOffsetByRecord, pendingUpserts.size());
 
-        targetIndex->liveDeltaFlatIndex.reserve(
-            targetIndex->liveDeltaFlatIndex.size() + estimatedTrigramsToAppend
-        );
+        reserveForAppend(targetIndex->liveDeltaFlatIndex, estimatedTrigramsToAppend);
 
-        targetIndex->liveDeltaBigramFlatIndex.reserve(
-            targetIndex->liveDeltaBigramFlatIndex.size() + estimatedBigramsToAppend
-        );
+        reserveForAppend(targetIndex->liveDeltaBigramFlatIndex, estimatedBigramsToAppend);
 
         if (targetIndex->fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-            targetIndex->liveFsIndexRecordRefs32.reserve(
-                targetIndex->liveFsIndexRecordRefs32.size() + pendingUpserts.size()
-            );
+            reserveForAppend(targetIndex->liveFsIndexRecordRefs32, pendingUpserts.size());
 
-            targetIndex->liveDirectoryFsIndexRecordRefs32.reserve(
-                targetIndex->liveDirectoryFsIndexRecordRefs32.size() + estimatedDirectoriesToAppend
-            );
+            reserveForAppend(targetIndex->liveDirectoryFsIndexRecordRefs32, estimatedDirectoriesToAppend);
         } else {
-            targetIndex->liveFsIndexRecordRefs64.reserve(
-                targetIndex->liveFsIndexRecordRefs64.size() + pendingUpserts.size()
-            );
+            reserveForAppend(targetIndex->liveFsIndexRecordRefs64, pendingUpserts.size());
 
-            targetIndex->liveDirectoryFsIndexRecordRefs64.reserve(
-                targetIndex->liveDirectoryFsIndexRecordRefs64.size() + estimatedDirectoriesToAppend
-            );
+            reserveForAppend(targetIndex->liveDirectoryFsIndexRecordRefs64, estimatedDirectoriesToAppend);
         }
 
 #ifdef KERYTHING_ENABLE_LOGGING
@@ -6156,12 +6151,8 @@ std::vector<IndexSummary> IndexController::indexSummaries() const
             const DeviceIndex& device = *deviceIndexPtr;
 
             qsizetype deletedRecordCount = 0;
-            for (uint32_t recordIdx = 0;
-                 recordIdx < static_cast<uint32_t>(device.fileRecords.size());
-                 ++recordIdx) {
-                if (device.isDeletedRecord(recordIdx)) {
-                    ++deletedRecordCount;
-                }
+            for (const uint64_t bits : device.deletedRecordBits) {
+                deletedRecordCount += std::popcount(bits);
             }
 
             QString displayName = device.primaryMountPoint.trimmed();
