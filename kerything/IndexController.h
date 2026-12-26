@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <QDir>
 #include <QDateTime>
@@ -163,6 +164,31 @@ public:
 
         std::vector<char> stringPool;
         std::vector<uint64_t> deletedRecordBits;
+
+        /*
+         * One bit per record: set when the record's own name, or the name of any
+         * parent directory, starts with '.'. Built on first use and discarded
+         * when live updates change names or parents.
+         */
+        mutable std::mutex hiddenRecordBitsMutex;
+        mutable std::vector<uint64_t> hiddenRecordBits;
+        mutable bool hiddenRecordBitsValid = false;
+
+        void ensureHiddenRecordBits() const;
+
+        void invalidateHiddenRecordBits()
+        {
+            const std::lock_guard guard(hiddenRecordBitsMutex);
+            hiddenRecordBitsValid = false;
+        }
+
+        // Requires a preceding ensureHiddenRecordBits() call.
+        [[nodiscard]] bool isHiddenRecord(uint32_t recordIdx) const noexcept
+        {
+            const std::size_t word = recordIdx / 64;
+            return word < hiddenRecordBits.size() &&
+                   (hiddenRecordBits[word] >> (recordIdx % 64) & 1u) != 0;
+        }
 
         [[nodiscard]] bool hasFileRecordNamespaces() const noexcept
         {

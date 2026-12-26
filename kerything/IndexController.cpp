@@ -12,7 +12,6 @@
 #include <limits>
 #include <numeric>
 #include <utility>
-#include <unordered_map>
 #include <unistd.h>
 
 #if defined(__GLIBC__)
@@ -3414,6 +3413,7 @@ quint64 IndexController::addDevice(
             deviceIndex.indexedFsNamespaces.clear();
             deviceIndex.stringPool.clear();
             deviceIndex.deletedRecordBits.clear();
+            deviceIndex.invalidateHiddenRecordBits();
             deviceIndex.lowercaseStringPool.clear();
             deviceIndex.lowercaseNameOffsetByRecord.clear();
             deviceIndex.trigramRanges.clear();
@@ -4573,6 +4573,10 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
             pendingUpserts = std::move(stillPending);
             consumedUpserts.assign(pendingUpserts.size(), 0);
         }
+    }
+
+    if (result.upserted > 0 || result.deleted > 0) {
+        targetIndex->invalidateHiddenRecordBits();
     }
 
     if (fsIndexMapsNeedRebuild) {
@@ -9440,7 +9444,70 @@ void IndexController::buildExtensionIndexByRequestId(quint32 requestId) {
     DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
     deviceIndex.buildExtensionIndex();
 }
-// LOCAL PATCH (skip hidden): see IndexController.h
+
+void IndexController::DeviceIndex::ensureHiddenRecordBits() const
+{
+    const std::lock_guard guard(hiddenRecordBitsMutex);
+
+    if (hiddenRecordBitsValid) {
+        return;
+    }
+
+    enum State : uint8_t { Unknown, InProgress, Visible, Hidden };
+
+    const std::size_t recordCount = fileRecords.size();
+    std::vector<uint8_t> states(recordCount, Unknown);
+    std::vector<uint32_t> chain;
+
+    const auto hasHiddenName = [this](const FileRecord& record) {
+        const std::size_t offset = record.nameOffset;
+        if (record.nameLen == 0 ||
+            offset > stringPool.size() ||
+            record.nameLen > stringPool.size() - offset) {
+            return false;
+        }
+
+        const std::string_view name(stringPool.data() + offset, record.nameLen);
+        return name.front() == '.' && name != "." && name != "..";
+    };
+
+    hiddenRecordBits.assign((recordCount + 63) / 64, 0);
+
+    for (std::size_t i = 0; i < recordCount; ++i) {
+        chain.clear();
+        uint32_t current = static_cast<uint32_t>(i);
+        uint8_t state = Visible;
+
+        // InProgress also stops the walk if the parent chain contains a cycle.
+        while (current < recordCount) {
+            if (states[current] != Unknown) {
+                state = states[current] == Hidden ? Hidden : Visible;
+                break;
+            }
+
+            chain.push_back(current);
+            states[current] = InProgress;
+
+            if (hasHiddenName(fileRecords[current])) {
+                state = Hidden;
+                break;
+            }
+
+            current = fileRecords[current].parentRecordIdx;
+        }
+
+        for (const uint32_t recordIdx : chain) {
+            states[recordIdx] = state;
+        }
+
+        if (states[i] == Hidden) {
+            hiddenRecordBits[i / 64] |= uint64_t{1} << (i % 64);
+        }
+    }
+
+    hiddenRecordBitsValid = true;
+}
+
 void IndexController::removeHiddenRecords(std::vector<RecordHandle>& handles) const
 {
     if (handles.empty()) {
@@ -9449,58 +9516,19 @@ void IndexController::removeHiddenRecords(std::vector<RecordHandle>& handles) co
 
     std::shared_lock lock(indexMutex_);
 
-    // Per-device memo of recordIdx -> "this record or an ancestor is hidden",
-    // so shared parent directories are only resolved once per search.
-    std::unordered_map<uint16_t, std::unordered_map<uint32_t, bool>> memoByIndex;
-    std::vector<uint32_t> chain;
+    for (const auto& [indexId, device] : indexByIndexId_) {
+        Q_UNUSED(indexId);
 
-    auto isHidden = [&](const DeviceIndex& dev,
-                        std::unordered_map<uint32_t, bool>& memo,
-                        uint32_t recordIdx) -> bool {
-        chain.clear();
-        bool hidden = false;
-        uint32_t current = recordIdx;
-        const std::size_t recordCount = dev.fileRecords.size();
-        std::size_t steps = 0;
-
-        while (current != 0xFFFFFFFF && current < recordCount && steps++ < 4096) {
-            if (const auto it = memo.find(current); it != memo.end()) {
-                hidden = it->second;
-                break;
-            }
-
-            chain.push_back(current);
-
-            const auto& r = dev.fileRecords[current];
-            if (r.nameLen > 0 &&
-                static_cast<std::size_t>(r.nameOffset) + r.nameLen <= dev.stringPool.size()) {
-                const std::string_view name(&dev.stringPool[r.nameOffset], r.nameLen);
-                if (name.front() == '.' && name != "." && name != "..") {
-                    hidden = true;
-                    break;
-                }
-            }
-
-            const uint32_t next = r.parentRecordIdx;
-            if (next == current) {
-                break;
-            }
-            current = next;
+        if (device && device->isReady) {
+            device->ensureHiddenRecordBits();
         }
+    }
 
-        for (const uint32_t idx : chain) {
-            memo[idx] = hidden;
-        }
-        return hidden;
-    };
-
-    std::erase_if(handles, [&](const RecordHandle& h) {
-        const DeviceIndex* dev = deviceIndexUnlocked(h.indexId);
-        if (!dev || !dev->isReady ||
-            static_cast<uint8_t>(dev->generation) != h.generation ||
-            h.recordIdx >= dev->fileRecords.size()) {
-            return false;
-        }
-        return isHidden(*dev, memoByIndex[h.indexId], h.recordIdx);
+    std::erase_if(handles, [&](const RecordHandle& handle) {
+        const DeviceIndex* device = deviceIndexUnlocked(handle.indexId);
+        return device &&
+               device->isReady &&
+               static_cast<uint8_t>(device->generation) == handle.generation &&
+               device->isHiddenRecord(handle.recordIdx);
     });
 }
