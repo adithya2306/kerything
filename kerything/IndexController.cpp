@@ -9168,19 +9168,37 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                 : handleLess(results[lhs], results[rhs]);
         });
     } else if (column == SearchResultColumn::Path) {
-        struct PathKey {
-            std::string pathKey;
+        /*
+         * Many results share a parent directory, so build and sort one path per
+         * distinct directory, then order the results by that directory's rank.
+         */
+        static constexpr uint32_t NoDirectory = std::numeric_limits<uint32_t>::max();
+        static constexpr uint32_t InvalidRank = std::numeric_limits<uint32_t>::max();
+
+        struct Directory {
+            const DeviceIndex* device = nullptr;
+            uint32_t parentRecordIdx = 0;
+            uint8_t mountPointIdx = RecordHandle::NoMountPoint;
             bool valid = false;
+            std::string path;
         };
 
-        std::vector<PathKey> keys(results.size());
+        std::vector<Directory> directories;
+        std::vector<uint32_t> directoryByResult(results.size(), NoDirectory);
 
         {
             std::shared_lock lock(indexMutex_);
 
-            for (size_t i = 0; i < results.size(); ++i) {
+            // (indexId, mountPointIdx) -> parentRecordIdx -> directory. Large
+            // result sets use a flat table, small ones avoid allocating it.
+            std::unordered_map<uint32_t, std::vector<uint32_t>> denseDirectories;
+            std::unordered_map<uint64_t, uint32_t> sparseDirectories;
+
+            static constexpr std::size_t DenseLookupThreshold = 50'000;
+            const bool useDenseLookup = results.size() >= DenseLookupThreshold;
+
+            for (std::size_t i = 0; i < results.size(); ++i) {
                 const auto& handle = results[i];
-                auto& key = keys[i];
 
                 const auto* device = deviceIndexUnlocked(handle.indexId);
                 if (!device ||
@@ -9191,38 +9209,125 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                     continue;
                 }
 
-                const auto& record = device->fileRecords[handle.recordIdx];
-                const auto parentPath = device->getFullPath(record.parentRecordIdx);
-                if (!parentPath) {
+                const uint32_t parentRecordIdx =
+                    device->fileRecords[handle.recordIdx].parentRecordIdx;
+
+                // Only the "no parent" marker may point outside the index.
+                if (parentRecordIdx >= device->fileRecords.size() &&
+                    parentRecordIdx != 0xFFFFFFFF) {
                     continue;
                 }
 
-                if (handle.mountPointIdx != RecordHandle::NoMountPoint &&
-                    handle.mountPointIdx < static_cast<uint8_t>(device->mountPoints.size())) {
-                    key.pathKey = device->mountedPathForMountPointIndex(
-                        static_cast<int>(handle.mountPointIdx),
-                        *parentPath
-                    ).toStdString();
+                const uint32_t locationKey =
+                    (static_cast<uint32_t>(handle.indexId) << 8) | handle.mountPointIdx;
+
+                uint32_t* directory = nullptr;
+
+                if (useDenseLookup) {
+                    auto& lookup = denseDirectories[locationKey];
+                    if (lookup.empty()) {
+                        lookup.resize(device->fileRecords.size() + 1, NoDirectory);
+                    }
+
+                    // Records without a parent use the last slot.
+                    const std::size_t slot = std::min<std::size_t>(
+                        parentRecordIdx,
+                        device->fileRecords.size()
+                    );
+                    directory = &lookup[slot];
                 } else {
-                    key.pathKey = *parentPath;
+                    directory = &sparseDirectories.try_emplace(
+                        (static_cast<uint64_t>(locationKey) << 32) | parentRecordIdx,
+                        NoDirectory
+                    ).first->second;
                 }
 
-                key.valid = true;
+                if (*directory == NoDirectory) {
+                    *directory = static_cast<uint32_t>(directories.size());
+                    directories.push_back({
+                        .device = device,
+                        .parentRecordIdx = parentRecordIdx,
+                        .mountPointIdx = handle.mountPointIdx
+                    });
+                }
+
+                directoryByResult[i] = *directory;
             }
+
+            std::for_each(
+                std::execution::par,
+                directories.begin(),
+                directories.end(),
+                [](Directory& directory) {
+                    const DeviceIndex& device = *directory.device;
+                    const auto parentPath = device.getFullPath(directory.parentRecordIdx);
+                    if (!parentPath) {
+                        return;
+                    }
+
+                    if (directory.mountPointIdx != RecordHandle::NoMountPoint &&
+                        directory.mountPointIdx < static_cast<uint8_t>(device.mountPoints.size())) {
+                        directory.path = device.mountedPathForMountPointIndex(
+                            static_cast<int>(directory.mountPointIdx),
+                            *parentPath
+                        ).toStdString();
+                    } else {
+                        directory.path = *parentPath;
+                    }
+
+                    directory.valid = true;
+                }
+            );
+        }
+
+        std::vector<uint32_t> directoryOrder(directories.size());
+        std::iota(directoryOrder.begin(), directoryOrder.end(), uint32_t{0});
+        std::sort(
+            std::execution::par,
+            directoryOrder.begin(),
+            directoryOrder.end(),
+            [&](uint32_t lhs, uint32_t rhs) {
+                return directories[lhs].path < directories[rhs].path;
+            }
+        );
+
+        // Directories with equal paths share a rank.
+        std::vector<uint32_t> rankByDirectory(directories.size(), InvalidRank);
+        uint32_t rank = 0;
+        const Directory* previous = nullptr;
+
+        for (const uint32_t directoryIdx : directoryOrder) {
+            const Directory& directory = directories[directoryIdx];
+            if (!directory.valid) {
+                continue;
+            }
+
+            if (previous && previous->path != directory.path) {
+                ++rank;
+            }
+
+            rankByDirectory[directoryIdx] = rank;
+            previous = &directory;
+        }
+
+        std::vector<uint32_t>& ranks = directoryByResult;
+        for (uint32_t& entry : ranks) {
+            entry = entry == NoDirectory ? InvalidRank : rankByDirectory[entry];
         }
 
         const bool descending = (sortOrder != Qt::AscendingOrder);
 
         sortOrderIndices([&](uint32_t lhs, uint32_t rhs) {
-            const auto& a = keys[lhs];
-            const auto& b = keys[rhs];
+            const uint32_t a = ranks[lhs];
+            const uint32_t b = ranks[rhs];
 
-            if (a.valid != b.valid) {
-                return a.valid;
+            // Results without a valid path stay last in both directions.
+            if ((a == InvalidRank) != (b == InvalidRank)) {
+                return b == InvalidRank;
             }
 
-            if (a.pathKey != b.pathKey) {
-                return descending ? (b.pathKey < a.pathKey) : (a.pathKey < b.pathKey);
+            if (a != b) {
+                return descending ? b < a : a < b;
             }
 
             return descending
