@@ -107,6 +107,7 @@ struct IndexSummary {
     qsizetype recordCount = 0;
     qsizetype deletedRecordCount = 0;
     bool ready = false;
+    bool scanning = false; // a new index is being built; the old one stays usable if ready
     bool mounted = false;
     bool searchable = false;
     bool showOfflineResults = true;

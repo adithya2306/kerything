@@ -12,6 +12,7 @@
 #include <QTimer>
 #include <QFutureWatcher>
 #include <QThreadPool>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include "DaemonClient.h"
 #include "DevicePreferenceChange.h"
@@ -61,6 +62,7 @@ public:
     [[nodiscard]] bool closeToTrayAvailable() const;
     void maybeShowCloseToTrayNoticeForClosingWindow(MainWindow* closingWindow);
     void quitApplication();
+    void continueQuitApplication();
     void finishQuitApplication();
     void showSavingBeforeQuitDialog();
     void updateSavingBeforeQuitDialog();
@@ -151,7 +153,8 @@ private:
     void syncLiveUpdateDevices();
     void loadSavedIndexes();
     void startAsyncIndexLoad(const QString& deviceId);
-    void onAsyncIndexLoadFinished();
+    bool cancelIndexLoad(const QString& deviceId);
+    void onSavedIndexLoaded(const QString& deviceId);
     void maybeSaveIndexForDevice(const QString& deviceId);
     void startAsyncIndexSave(const QString& deviceId, IndexController::CoreSnapshot snapshot);
     void onAsyncIndexSaveFinished();
@@ -167,12 +170,58 @@ private:
         qsizetype stringPoolBytes = 0;
     };
 
-    struct IndexLoadResult {
-        QString deviceId;
-        bool success = false;
-        QString errorText;
-        std::optional<IndexController::CoreSnapshot> snapshot;
+    struct LiveUpdateJobResult {
+        IndexController::LiveUpdateApplyResult applied;
+        bool updateTimeChanged = false;
+
+        [[nodiscard]] bool indexChanged() const noexcept
+        {
+            return applied.upserted > 0 ||
+                   applied.deleted > 0 ||
+                   applied.metadataChanged > 0;
+        }
+
+        [[nodiscard]] bool indexHealthChanged() const noexcept
+        {
+            return applied.needsRescan > 0 ||
+                   applied.missingParent > 0 ||
+                   applied.unsupported > 0;
+        }
     };
+
+    /**
+     * @brief Runs work on the index thread, then done with its result here.
+     *
+     * Jobs run one at a time and in order. A live update that arrives while an
+     * index is being built is therefore applied to the new index.
+     */
+    template<typename Work, typename Done>
+    void runIndexJob(Work work, Done done)
+    {
+        using Watcher = QFutureWatcher<std::invoke_result_t<Work>>;
+        auto* watcher = new Watcher(this);
+
+        connect(watcher, &Watcher::finished, this, [this, watcher, done = std::move(done)]() {
+            watcher->deleteLater();
+            --pendingIndexJobs_;
+            done(watcher->result());
+
+            if (quitAfterPendingIndexSaves_) {
+                continueQuitApplication();
+            }
+        });
+        ++pendingIndexJobs_;
+        watcher->setFuture(QtConcurrent::run(&indexThreadPool_, std::move(work)));
+    }
+
+    void onScannedIndexBuilt(
+        quint32 requestId,
+        const QString& deviceId,
+        bool deviceIdMatches,
+        bool published
+    );
+    void onLiveUpdatesApplied(const QString& deviceId, const LiveUpdateJobResult& job);
+    void discardScan(quint32 requestId);
 
     QApplication& app_;
     SingleInstanceServer* instanceServer_ = nullptr;
@@ -182,15 +231,15 @@ private:
     Preferences preferences_;
 
     QSet<QString> savingIndexDeviceIds_;
-    QSet<QString> loadingIndexDeviceIds_;
+    QHash<QString, std::shared_ptr<std::atomic_bool>> indexLoadCancellation_;
     QSet<QString> dirtyIndexDeviceIds_;
     QHash<QFutureWatcher<IndexSaveResult>*, QString> indexSaveDeviceIdsByWatcher_;
-    QHash<QFutureWatcher<IndexLoadResult>*, QString> indexLoadDeviceIdsByWatcher_;
 
     QPointer<QDialog> savingBeforeQuitDialog_;
     QLabel* savingBeforeQuitLabel_ = nullptr;
     QPushButton* savingBeforeQuitNowButton_ = nullptr;
     bool quitAfterPendingIndexSaves_ = false;
+    int pendingIndexJobs_ = 0;
 
     // requestId -> stable deviceId
     QHash<quint32, QString> scanRequestDeviceIds_;
@@ -224,6 +273,7 @@ private:
 
     // Destroyed first, so no worker outlives the controllers it uses.
     QThreadPool searchThreadPool_;
+    QThreadPool indexThreadPool_;
 };
 
 #endif // KERYTHING_APPCONTROLLER_H

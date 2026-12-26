@@ -110,7 +110,7 @@ public:
     using BigramRange = TrigramRange;
 
     struct DeviceIndex {
-        quint64 indexId;
+        quint64 indexId = 0;
         QString deviceId; // stable persistent ID, e.g. partuuid:...
         QString devNode;  // resolved block node, e.g. /dev/nvme0n1p2
         QString fsType;
@@ -2547,7 +2547,25 @@ public:
 
     const DeviceIndex* deviceIndex(quint64 indexId) const;
 
-    quint64 addDevice(
+    /**
+     * @brief An index that is built away from the searchable ones.
+     *
+     * It becomes visible to searches only through publishIndex(), which does
+     * nothing once cancelled is set.
+     */
+    struct IndexBuild {
+        std::shared_ptr<DeviceIndex> device;
+        std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
+
+        // Scans take over the entry of whichever device used the same node before.
+        bool replaceSameDevNode = false;
+    };
+
+    /*
+     * Scan results are collected here while any existing index for the device
+     * stays searchable. Call these from the UI thread only.
+     */
+    void beginScan(
         const QString& deviceId,
         const QString& devNode,
         const QString& fsType,
@@ -2557,9 +2575,22 @@ public:
         const std::vector<BlockDeviceMountInfo>& mounts,
         quint32 requestId
     );
+    /** @brief Hands the collected scan over for building. The scan stays pending. */
+    [[nodiscard]] std::optional<IndexBuild> takeScanForBuilding(quint32 requestId);
+    [[nodiscard]] bool isScanBuilding(quint32 requestId) const;
+    /** @brief Forgets a pending scan and keeps its result from being published. */
+    bool discardScan(quint32 requestId);
+
+    /*
+     * Slow steps for a worker thread. All index changes made by workers must run
+     * one after another, so that live updates apply to the newest index.
+     */
+    static void buildScannedIndex(DeviceIndex& device);
+    [[nodiscard]] static std::shared_ptr<DeviceIndex> buildIndexFromSnapshot(CoreSnapshot snapshot);
+    bool publishIndex(const IndexBuild& build);
+
     void removeDeviceByIndexId(quint64 indexId);
     bool removeDeviceByDeviceId(const QString& deviceId);
-    bool removeDeviceByRequestId(quint32 requestId);
     void appendDeviceFileRecordsByRequestId(quint32 requestId, const std::vector<FileRecord>& records);
     void appendDeviceFileRecordNamespacesByRequestId(
         quint32 requestId,
@@ -2567,7 +2598,6 @@ public:
     );
     void appendDeviceStringPoolByRequestId(quint32 requestId, QByteArrayView stringPool);
     bool validateScanSidecarsByRequestId(quint32 requestId, QString* errorText = nullptr);
-    bool removeRequestId(quint32 requestId);
     bool updateDeviceRuntimeStateByDeviceId(
         const QString& deviceId,
         bool mounted,
@@ -2610,22 +2640,15 @@ public:
         Qt::SortOrder sortOrder,
         SortScratch& scratch
     ) const;
-    void resolveParentPointersByRequestId(quint32 requestId);
-    void buildLowercaseStringPoolByRequestId(quint32 requestId);
-    void sortByNameAscendingParallelByRequestId(quint32 requestId);
-    void buildTrigramIndexParallelByRequestId(quint32 requestId);
-    void buildBigramIndexParallelByRequestId(quint32 requestId);
-    void buildExtensionIndexByRequestId(quint32 requestId);
-    void setReadyState(quint32 requestId, bool isReady);
     bool setStaleReasonsByDeviceId(const QString& deviceId, IndexStaleReason reasons);
     bool addStaleReasonByDeviceId(const QString& deviceId, IndexStaleReason reason);
     bool clearStaleReasonByDeviceId(const QString& deviceId, IndexStaleReason reason);
     bool markStaleByDeviceId(const QString& deviceId, bool stale = true);
+    /** @brief Meant for worker threads, like applyLiveUpdateOperations(). */
     bool markUpdatedByDeviceId(const QString& deviceId, qint64 updateTime = 0);
     [[nodiscard]] bool hasStaleIndexes() const;
     [[nodiscard]] QStringList staleDeviceIds() const;
     [[nodiscard]] std::optional<CoreSnapshot> coreSnapshotForDeviceId(const QString& deviceId) const;
-    bool addDeviceFromCoreSnapshot(CoreSnapshot snapshot);
     [[nodiscard]] QString memoryStatsText() const;
     [[nodiscard]] std::vector<IndexSummary> indexSummaries() const;
     LiveUpdateApplyResult applyLiveUpdateOperations(
@@ -2782,13 +2805,30 @@ private:
 
     void waitForForegroundWriters() const;
 
+    struct PendingScan {
+        IndexBuild build;
+        bool building = false;
+        qsizetype recordCount = 0;
+    };
+
+    [[nodiscard]] DeviceIndex* collectingScan(quint32 requestId, const char* caller);
+
     quint64 nextIndexId_ = 1;
 
+    /*
+     * Guards the structures only searches and live updates use: the trigram,
+     * bigram, extension, fs-index and parent-child lookups. Rebuilding them is
+     * slow, so it must not happen under indexMutex_, which the UI thread needs
+     * for painting. Lock this one first when taking both, and never from the UI.
+     */
+    mutable std::shared_mutex lookupMutex_;
+
+    // Guards everything else in the published indexes, and the maps below.
     mutable std::shared_mutex indexMutex_;
     std::atomic<int> foregroundWriters_{0};
 
     // indexId -> in-memory index
-    std::unordered_map<quint64, std::unique_ptr<DeviceIndex>> indexByIndexId_;
+    std::unordered_map<quint64, std::shared_ptr<DeviceIndex>> indexByIndexId_;
 
     // Fast non-owning lookup table for hot paths. Entries are nullptr after removal.
     std::vector<DeviceIndex*> indexLookupByIndexId_;
@@ -2796,10 +2836,8 @@ private:
     // devNode -> in-memory index
     std::unordered_map<QString, quint64> indexIdByDevNode_;
 
-    // requestId -> indexId
-    // To go from requestId -> in-memory index, use:
-    // requestId -> indexId -> in-memory index
-    std::unordered_map<quint64, quint64> indexIdByRequestId_;
+    // Scans that are not published yet, by requestId. UI thread only.
+    std::unordered_map<quint32, PendingScan> pendingScans_;
 
     SavedIndexInfoProvider savedIndexInfoProvider_;
 };

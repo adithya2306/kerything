@@ -3405,7 +3405,7 @@ IndexController::DeviceIndex* IndexController::deviceIndexUnlocked(quint64 index
     return indexLookupByIndexId_[static_cast<std::size_t>(indexId)];
 }
 
-quint64 IndexController::addDevice(
+void IndexController::beginScan(
     const QString& deviceId,
     const QString& devNode,
     const QString& fsType,
@@ -3415,118 +3415,159 @@ quint64 IndexController::addDevice(
     const std::vector<BlockDeviceMountInfo>& mounts,
     quint32 requestId
 ) {
-    const ForegroundWriteLock lock(*this);
-
     // Check whether devNode is valid
     if (devNode.isEmpty()) {
         std::cerr << "IndexController: Empty devNode provided for requestId=" << requestId << "\n";
-        return 0;
+        return;
     }
 
-    // Check whether a DeviceIndex with the given devNode already exists.
-    // If so, update the existing DeviceIndex with the new information and clear
-    // the file records and string pool.
-    const auto existingDevNodeIt = indexIdByDevNode_.find(devNode);
-    if (existingDevNodeIt != indexIdByDevNode_.end()) {
-        const quint64 existingIndexId = existingDevNodeIt->second;
+    auto device = std::make_shared<DeviceIndex>();
+    device->fsType = fsType;
+    device->label = label;
+    device->deviceId = deviceId;
+    device->devNode = devNode;
+    device->mountPoints = mountPoints;
+    device->primaryMountPoint = primaryMountPoint;
+    device->mounts = mounts;
+    device->mounted = !mountPoints.isEmpty();
 
-        if (DeviceIndex* existingDeviceIndex = deviceIndexUnlocked(existingIndexId)) {
-            indexIdByRequestId_[requestId] = existingIndexId;
-
-            DeviceIndex& deviceIndex = *existingDeviceIndex;
-            deviceIndex.fsType = fsType;
-            deviceIndex.label = label;
-            deviceIndex.deviceId = deviceId;
-            deviceIndex.devNode = devNode;
-            deviceIndex.mountPoints = mountPoints;
-            deviceIndex.primaryMountPoint = primaryMountPoint;
-            deviceIndex.mounts = mounts;
-            deviceIndex.mounted = !mountPoints.isEmpty();
-            deviceIndex.isReady = false;
-            deviceIndex.staleReasons = IndexStaleReason::None;
-            deviceIndex.fileRecords.clear();
-            deviceIndex.fileRecordNamespaces.clear();
-            deviceIndex.indexedFsNamespaces.clear();
-            deviceIndex.stringPool.clear();
-            deviceIndex.deletedRecordBits.clear();
-            deviceIndex.invalidateHiddenRecordBits();
-            deviceIndex.lowercaseStringPool.clear();
-            deviceIndex.lowercaseNameOffsetByRecord.clear();
-            deviceIndex.trigramRanges.clear();
-            deviceIndex.trigramPostings.clear();
-            deviceIndex.bigramRanges.clear();
-            deviceIndex.bigramPostings.clear();
-            deviceIndex.liveDeltaFlatIndex.clear();
-            deviceIndex.liveDeltaBigramFlatIndex.clear();
-            deviceIndex.recordsByExtension.clear();
-            deviceIndex.extensionIndexEntryCount = 0;
-            deviceIndex.extensionIndexLiveDeltaEntries = 0;
-            deviceIndex.fsIndexRefStorage = DeviceIndex::FsIndexRefStorage::UInt64;
-            deviceIndex.directoryFsIndexRecordRefs32.clear();
-            deviceIndex.directoryFsIndexRecordRefs64.clear();
-            deviceIndex.liveDirectoryFsIndexRecordRefs32.clear();
-            deviceIndex.liveDirectoryFsIndexRecordRefs64.clear();
-            deviceIndex.fsIndexRecordRefs32.clear();
-            deviceIndex.fsIndexRecordRefs64.clear();
-            deviceIndex.liveFsIndexRecordRefs32.clear();
-            deviceIndex.liveFsIndexRecordRefs64.clear();
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.clear();
-            deviceIndex.namespacedFsIndexRecordRefs.clear();
-            deviceIndex.clearChildRecordIndex();
-            deviceIndex.fsIndexLookupScratch.clear();
-            deviceIndex.generation++;
-            deviceIndex.lastIndexedTime = 0;
+    PendingScan scan;
+    scan.build.device = std::move(device);
+    scan.build.replaceSameDevNode = true;
+    pendingScans_.insert_or_assign(requestId, std::move(scan));
 
 #ifdef KERYTHING_ENABLE_LOGGING
-            std::cout << "IndexController: Device already exists, so it was reset for devNode="
-                      << devNode.toStdString()
-                      << " indexId=" << existingIndexId
-                      << "\n";
-#endif
-            return 0;
-        }
-
-        // Stale path mapping: remove it and fall through to create a new device
-        indexIdByDevNode_.erase(existingDevNodeIt);
-    }
-
-    quint64 indexId = nextIndexId_++;
-
-    std::unique_ptr<DeviceIndex> deviceIndex = std::make_unique<DeviceIndex>();
-    deviceIndex->indexId = indexId;
-    deviceIndex->fsType = fsType;
-    deviceIndex->label = label;
-    deviceIndex->deviceId = deviceId;
-    deviceIndex->devNode = devNode;
-    deviceIndex->mountPoints = mountPoints;
-    deviceIndex->primaryMountPoint = primaryMountPoint;
-    deviceIndex->mounts = mounts;
-    deviceIndex->mounted = !mountPoints.isEmpty();
-    deviceIndex->staleReasons = IndexStaleReason::None;
-
-    DeviceIndex* deviceIndexRaw = deviceIndex.get();
-
-    indexByIndexId_.emplace(indexId, std::move(deviceIndex));
-
-    if (indexId >= indexLookupByIndexId_.size()) {
-        indexLookupByIndexId_.resize(static_cast<std::size_t>(indexId) + 1, nullptr);
-    }
-
-    indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = deviceIndexRaw;
-
-    indexIdByDevNode_[devNode] = indexId;
-    indexIdByRequestId_[requestId] = indexId;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "IndexController: Added device " << devNode.toStdString()
+    std::cout << "IndexController: Started collecting scan"
               << " deviceId=" << deviceId.toStdString()
               << " devNode=" << devNode.toStdString()
               << " fsType=" << fsType.toStdString()
-              << " indexId=" << indexId
               << " requestId=" << requestId << "\n";
 #endif
+}
 
-    return indexId;
+IndexController::DeviceIndex* IndexController::collectingScan(quint32 requestId, const char* caller)
+{
+    const auto it = pendingScans_.find(requestId);
+    if (it == pendingScans_.end() || it->second.building) {
+        std::cerr << "IndexController: " << caller << ": No scan in progress for requestId="
+                  << requestId << "\n";
+        return nullptr;
+    }
+
+    return it->second.build.device.get();
+}
+
+std::optional<IndexController::IndexBuild> IndexController::takeScanForBuilding(quint32 requestId)
+{
+    const DeviceIndex* device = collectingScan(requestId, "takeScanForBuilding");
+    if (!device) {
+        return std::nullopt;
+    }
+
+    PendingScan& scan = pendingScans_.at(requestId);
+    scan.building = true;
+    scan.recordCount = static_cast<qsizetype>(device->fileRecords.size());
+    return scan.build;
+}
+
+bool IndexController::isScanBuilding(quint32 requestId) const
+{
+    const auto it = pendingScans_.find(requestId);
+    return it != pendingScans_.end() && it->second.building;
+}
+
+bool IndexController::discardScan(quint32 requestId)
+{
+    const auto it = pendingScans_.find(requestId);
+    if (it == pendingScans_.end()) {
+        return false;
+    }
+
+    *it->second.build.cancelled = true;
+    pendingScans_.erase(it);
+    return true;
+}
+
+void IndexController::buildScannedIndex(DeviceIndex& device)
+{
+    device.buildLowercaseStringPool();
+    device.sortByNameAscendingParallel();
+    device.resolveParentPointers();
+    device.buildTrigramIndexParallel();
+    device.buildBigramIndexParallel();
+    device.buildExtensionIndex();
+
+    device.staleReasons = IndexStaleReason::None;
+    device.lastIndexedTime = QDateTime::currentSecsSinceEpoch();
+    device.lastUpdatedTime = device.lastIndexedTime;
+    device.compactDeletedRecordBits();
+    device.stringPool.shrink_to_fit();
+    device.fileRecordNamespaces.shrink_to_fit();
+    device.namespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
+    device.namespacedFsIndexRecordRefs.shrink_to_fit();
+}
+
+bool IndexController::publishIndex(const IndexBuild& build)
+{
+    const std::shared_ptr<DeviceIndex>& device = build.device;
+    std::shared_ptr<DeviceIndex> replaced;
+
+    {
+        const std::unique_lock lock(indexMutex_);
+
+        if (*build.cancelled) {
+            return false;
+        }
+
+        for (const auto& [indexId, existing] : indexByIndexId_) {
+            Q_UNUSED(indexId);
+
+            if (!device->deviceId.isEmpty() && existing->deviceId == device->deviceId) {
+                replaced = existing;
+                break;
+            }
+        }
+
+        if (!replaced && build.replaceSameDevNode) {
+            const auto it = indexIdByDevNode_.find(device->devNode);
+            if (it != indexIdByDevNode_.end()) {
+                replaced = indexByIndexId_.at(it->second);
+            }
+        }
+
+        if (replaced) {
+            // Existing results refer to the previous generation, so they cannot
+            // be mistaken for records of the new index.
+            device->indexId = replaced->indexId;
+            device->generation = replaced->generation + 1;
+
+            const auto it = indexIdByDevNode_.find(replaced->devNode);
+            if (it != indexIdByDevNode_.end() && it->second == replaced->indexId) {
+                indexIdByDevNode_.erase(it);
+            }
+        } else {
+            device->indexId = nextIndexId_++;
+        }
+
+        const auto slot = static_cast<std::size_t>(device->indexId);
+        if (slot >= indexLookupByIndexId_.size()) {
+            indexLookupByIndexId_.resize(slot + 1, nullptr);
+        }
+
+        device->isReady = true;
+        indexLookupByIndexId_[slot] = device.get();
+        indexByIndexId_[device->indexId] = device;
+        indexIdByDevNode_[device->devNode] = device->indexId;
+    }
+
+    // Free the old index before trimming, and outside the lock.
+    replaced.reset();
+
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+
+    return true;
 }
 
 void IndexController::removeDeviceByIndexId(quint64 indexId) {
@@ -3591,17 +3632,6 @@ bool IndexController::removeDeviceByIndexIdUnlocked(quint64 indexId) {
         indexIdByDevNode_.erase(pathIt);
     }
 
-    // Remove any requestId -> indexId entries that refer to this device.
-    // This keeps the request lookup table from holding stale references after
-    // a cancellation or failed scan.
-    for (auto it = indexIdByRequestId_.begin(); it != indexIdByRequestId_.end(); ) {
-        if (it->second == indexId) {
-            it = indexIdByRequestId_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
     // Finally remove the owned DeviceIndex itself.
     if (indexId < indexLookupByIndexId_.size()) {
         indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = nullptr;
@@ -3618,65 +3648,18 @@ bool IndexController::removeDeviceByIndexIdUnlocked(quint64 indexId) {
     return true;
 }
 
-bool IndexController::removeDeviceByRequestId(quint32 requestId) {
-    quint64 removedIndexId = 0;
-    bool removed = false;
-
-    {
-        const ForegroundWriteLock lock(*this);
-
-        // Resolve the request to the device it belongs to.
-        const auto requestIt = indexIdByRequestId_.find(requestId);
-        if (requestIt == indexIdByRequestId_.end()) {
-            return false;
-        }
-
-        removedIndexId = requestIt->second;
-
-        // Remove the request mapping first so we don't leave a stale in-flight request.
-        indexIdByRequestId_.erase(requestIt);
-
-        // Remove the associated device and all of its reverse mappings.
-        removed = removeDeviceByIndexIdUnlocked(removedIndexId);
-    }
-
-    if (removed) {
-        Q_EMIT deviceRemoved(removedIndexId);
-    }
-
-    return removed;
-}
-
 void IndexController::appendDeviceFileRecordsByRequestId(const quint32 requestId, const std::vector<FileRecord> &records) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for requestId=" << requestId << "\n";
+    DeviceIndex* scan = collectingScan(requestId, "appendDeviceFileRecords");
+    if (!scan) {
         return;
     }
 
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
+    DeviceIndex& deviceIndex = *scan;
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "IndexController: Appending " << records.size()
               << " file records to device " << deviceIndex.devNode.toStdString() << "\n";
 #endif
-
-    // Get the count of how many file records were the index before appending
-    const std::size_t fileRecordsCountBefore = deviceIndex.fileRecords.size();
-
-    // Reserve space for the new records
-    deviceIndex.fileRecords.reserve(fileRecordsCountBefore + records.size());
 
     // Insert the new records into the device index.
     // Parent pointers are resolved once after the full scan has completed.
@@ -3693,30 +3676,12 @@ void IndexController::appendDeviceFileRecordNamespacesByRequestId(
     const quint32 requestId,
     const std::vector<FileRecordNamespace>& namespaces)
 {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecordNamespaces: No device index for requestId="
-                  << requestId << "\n";
+    DeviceIndex* scan = collectingScan(requestId, "appendDeviceFileRecordNamespaces");
+    if (!scan) {
         return;
     }
 
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecordNamespaces: No device index for indexId="
-                  << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-    deviceIndex.fileRecordNamespaces.reserve(
-        deviceIndex.fileRecordNamespaces.size() + namespaces.size()
-    );
+    DeviceIndex& deviceIndex = *scan;
 
     deviceIndex.fileRecordNamespaces.insert(
         deviceIndex.fileRecordNamespaces.end(),
@@ -3737,32 +3702,17 @@ void IndexController::appendDeviceFileRecordNamespacesByRequestId(
 }
 
 void IndexController::appendDeviceStringPoolByRequestId(const quint32 requestId, QByteArrayView stringPool) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for requestId=" << requestId << "\n";
+    DeviceIndex* scan = collectingScan(requestId, "appendDeviceStringPool");
+    if (!scan) {
         return;
     }
 
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: appendDeviceFileRecords: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
+    DeviceIndex& deviceIndex = *scan;
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "IndexController: Appending " << stringPool.size()
               << " string pool characters to device devNode=" << deviceIndex.devNode.toStdString() << "\n";
 #endif
-
-    // Reserve space for the new records
-    deviceIndex.stringPool.reserve(deviceIndex.stringPool.size() + static_cast<size_t>(stringPool.size()));
 
     // Insert the new string pool data into the device index
     deviceIndex.stringPool.insert(deviceIndex.stringPool.end(), stringPool.begin(), stringPool.end());
@@ -3775,31 +3725,16 @@ void IndexController::appendDeviceStringPoolByRequestId(const quint32 requestId,
 
 bool IndexController::validateScanSidecarsByRequestId(quint32 requestId, QString* errorText)
 {
-    std::shared_lock lock(indexMutex_);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
+    const DeviceIndex* scan = collectingScan(requestId, "validateScanSidecars");
+    if (!scan) {
         if (errorText) {
-            *errorText = QStringLiteral("No device index for requestId=%1").arg(requestId);
+            *errorText = QStringLiteral("No scan in progress for requestId=%1").arg(requestId);
         }
 
         return false;
     }
 
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end() || !existingDeviceIndexIt->second) {
-        if (errorText) {
-            *errorText = QStringLiteral("No device index for indexId=%1 requestId=%2")
-                .arg(existingIndexId)
-                .arg(requestId);
-        }
-
-        return false;
-    }
-
-    const DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
+    const DeviceIndex& deviceIndex = *scan;
 
     const bool namespaceSidecarRequired =
         deviceIndex.fsType.trimmed().compare(QStringLiteral("btrfs"), Qt::CaseInsensitive) == 0;
@@ -3830,12 +3765,6 @@ bool IndexController::validateScanSidecarsByRequestId(quint32 requestId, QString
     return true;
 }
 
-bool IndexController::removeRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    return indexIdByRequestId_.erase(requestId) > 0;
-}
-
 bool IndexController::updateDeviceRuntimeStateByDeviceId(
     const QString& deviceId,
     bool mounted,
@@ -3848,6 +3777,27 @@ bool IndexController::updateDeviceRuntimeStateByDeviceId(
         return false;
     }
 
+    const auto applyState = [&](DeviceIndex& device) {
+        device.mounted = mounted;
+        device.showOfflineResults = showOfflineResults;
+
+        if (!mountPoints.isEmpty() || !primaryMountPoint.isEmpty() || !mounted) {
+            device.mountPoints = mountPoints;
+            device.primaryMountPoint = primaryMountPoint;
+            device.mounts = mounts;
+        }
+    };
+
+    // Scans that are already building belong to the worker. Their state has to
+    // be updated again once they are published.
+    for (auto& [requestId, scan] : pendingScans_) {
+        Q_UNUSED(requestId);
+
+        if (!scan.building && scan.build.device->deviceId == deviceId) {
+            applyState(*scan.build.device);
+        }
+    }
+
     const ForegroundWriteLock lock(*this);
 
     for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
@@ -3855,14 +3805,7 @@ bool IndexController::updateDeviceRuntimeStateByDeviceId(
             continue;
         }
 
-        deviceIndex->mounted = mounted;
-        deviceIndex->showOfflineResults = showOfflineResults;
-
-        if (!mountPoints.isEmpty() || !primaryMountPoint.isEmpty() || !mounted) {
-            deviceIndex->mountPoints = mountPoints;
-            deviceIndex->primaryMountPoint = primaryMountPoint;
-            deviceIndex->mounts = mounts;
-        }
+        applyState(*deviceIndex);
 
 #ifdef KERYTHING_ENABLE_LOGGING
         std::cout << "IndexController: Updated runtime state"
@@ -3931,13 +3874,15 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         return result;
     }
 
-    const ForegroundWriteLock lock(*this);
+    const std::unique_lock lookupLock(lookupMutex_);
+    std::unique_lock lock(indexMutex_);
 
-    DeviceIndex* targetIndex = nullptr;
+    // Keeps the index alive if the UI removes it while lookups are rebuilt.
+    std::shared_ptr<DeviceIndex> targetIndex;
 
     for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
         if (deviceIndex && deviceIndex->deviceId == deviceId) {
-            targetIndex = deviceIndex.get();
+            targetIndex = deviceIndex;
             break;
         }
     }
@@ -4595,6 +4540,10 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         targetIndex->invalidateHiddenRecordBits();
     }
 
+    // Everything below only touches lookup structures, which the UI never reads.
+    // Let it paint while they are rebuilt.
+    lock.unlock();
+
     if (fsIndexMapsNeedRebuild) {
         PhaseTimer timer(
             QStringLiteral("live batch #%1 rebuild fs index maps").arg(liveBatchDebugId),
@@ -4737,51 +4686,6 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
     return result;
 }
 
-void IndexController::setReadyState(quint32 requestId, bool isReady) {
-    bool shouldTrimAllocator = false;
-
-    {
-        const ForegroundWriteLock lock(*this);
-
-        const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-        if (existingIndexIdIt == indexIdByRequestId_.end()) {
-            std::cerr << "IndexController: setReadyState: No device index for requestId=" << requestId << "\n";
-            return;
-        }
-
-        const quint64 existingIndexId = existingIndexIdIt->second;
-
-        const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-        if (existingDeviceIndexIt == indexByIndexId_.end()) {
-            std::cerr << "IndexController: setReadyState: No device index for indexId=" << existingIndexId
-                      << " requestId=" << requestId << "\n";
-            return;
-        }
-
-        DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-
-        const bool becameReady = isReady && !deviceIndex.isReady;
-        deviceIndex.isReady = isReady;
-
-        if (becameReady) {
-            deviceIndex.staleReasons = IndexStaleReason::None;
-            deviceIndex.lastIndexedTime = QDateTime::currentSecsSinceEpoch();
-            deviceIndex.lastUpdatedTime = deviceIndex.lastIndexedTime;
-            deviceIndex.compactDeletedRecordBits();
-            deviceIndex.fileRecordNamespaces.shrink_to_fit();
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
-            deviceIndex.namespacedFsIndexRecordRefs.shrink_to_fit();
-            shouldTrimAllocator = true;
-        }
-    }
-
-#if defined(__GLIBC__)
-    if (shouldTrimAllocator) {
-        ::malloc_trim(0);
-    }
-#endif
-}
-
 bool IndexController::setStaleReasonsByDeviceId(
     const QString& deviceId,
     IndexStaleReason reasons
@@ -4890,7 +4794,7 @@ bool IndexController::markUpdatedByDeviceId(const QString& deviceId, qint64 upda
         updateTime = QDateTime::currentSecsSinceEpoch();
     }
 
-    const ForegroundWriteLock lock(*this);
+    const std::unique_lock lock(indexMutex_);
 
     bool changed = false;
 
@@ -4992,67 +4896,43 @@ std::optional<IndexController::CoreSnapshot> IndexController::coreSnapshotForDev
     return std::nullopt;
 }
 
-bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
-{
+std::shared_ptr<IndexController::DeviceIndex> IndexController::buildIndexFromSnapshot(
+    CoreSnapshot snapshot
+) {
     if (snapshot.deviceId.isEmpty() || snapshot.devNode.isEmpty()) {
-        return false;
+        return nullptr;
     }
 
-    std::unique_ptr<DeviceIndex> deviceIndex = std::make_unique<DeviceIndex>();
+    auto device = std::make_shared<DeviceIndex>();
+    device->deviceId = snapshot.deviceId;
+    device->devNode = snapshot.devNode;
+    device->fsType = snapshot.fsType;
+    device->label = snapshot.label;
+    device->mountPoints = snapshot.mountPoints;
+    device->primaryMountPoint = snapshot.primaryMountPoint;
+    device->mounts = snapshot.mounts;
+    device->mounted = snapshot.mounted;
+    device->showOfflineResults = snapshot.showOfflineResults;
+    device->lastIndexedTime = snapshot.lastIndexedTime;
+    device->lastUpdatedTime = snapshot.lastUpdatedTime;
+    device->staleReasons = IndexStaleReason::LoadedFromDiskNeedsRefresh;
+    device->fileRecords = std::move(snapshot.fileRecords);
+    device->fileRecordNamespaces = std::move(snapshot.fileRecordNamespaces);
+    device->stringPool = std::move(snapshot.stringPool);
+    device->deletedRecordBits = std::move(snapshot.deletedRecordBits);
 
-    {
-        const ForegroundWriteLock lock(*this);
+    device->buildLowercaseStringPool();
+    device->resolveParentPointers();
+    device->buildTrigramIndexParallel();
+    device->buildBigramIndexParallel();
+    device->buildExtensionIndex();
 
-        for (const auto& [existingIndexId, existingIndex] : indexByIndexId_) {
-            if (existingIndex && existingIndex->deviceId == snapshot.deviceId) {
-                removeDeviceByIndexIdUnlocked(existingIndexId);
-                break;
-            }
-        }
-
-        const quint64 indexId = nextIndexId_++;
-
-        deviceIndex->indexId = indexId;
-        deviceIndex->deviceId = snapshot.deviceId;
-        deviceIndex->devNode = snapshot.devNode;
-        deviceIndex->fsType = snapshot.fsType;
-        deviceIndex->label = snapshot.label;
-        deviceIndex->mountPoints = snapshot.mountPoints;
-        deviceIndex->primaryMountPoint = snapshot.primaryMountPoint;
-        deviceIndex->mounts = snapshot.mounts;
-        deviceIndex->mounted = snapshot.mounted;
-        deviceIndex->showOfflineResults = snapshot.showOfflineResults;
-        deviceIndex->lastIndexedTime = snapshot.lastIndexedTime;
-        deviceIndex->lastUpdatedTime = snapshot.lastUpdatedTime;
-        deviceIndex->staleReasons = IndexStaleReason::LoadedFromDiskNeedsRefresh;
-        deviceIndex->fileRecords = std::move(snapshot.fileRecords);
-        deviceIndex->fileRecordNamespaces = std::move(snapshot.fileRecordNamespaces);
-        deviceIndex->stringPool = std::move(snapshot.stringPool);
-        deviceIndex->deletedRecordBits = std::move(snapshot.deletedRecordBits);
-
-        DeviceIndex* raw = deviceIndex.get();
-        indexByIndexId_.emplace(indexId, std::move(deviceIndex));
-
-        if (indexId >= indexLookupByIndexId_.size()) {
-            indexLookupByIndexId_.resize(static_cast<std::size_t>(indexId) + 1, nullptr);
-        }
-
-        indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = raw;
-        indexIdByDevNode_[raw->devNode] = indexId;
-
-        raw->buildLowercaseStringPool();
-        raw->resolveParentPointers();
-        raw->buildTrigramIndexParallel();
-        raw->buildBigramIndexParallel();
-        raw->buildExtensionIndex();
-        raw->isReady = true;
-    }
-
-    return true;
+    return device;
 }
 
 QString IndexController::memoryStatsText() const
 {
+    std::shared_lock lookupLock(lookupMutex_);
     std::shared_lock lock(indexMutex_);
 
     QString text;
@@ -5097,11 +4977,7 @@ QString IndexController::memoryStatsText() const
         << '/'
         << indexIdByDevNode_.bucket_count()
         << '\n';
-    out << "  indexIdByRequestId entries/buckets: "
-        << indexIdByRequestId_.size()
-        << '/'
-        << indexIdByRequestId_.bucket_count()
-        << "\n\n";
+    out << "  pending scans: " << pendingScans_.size() << "\n\n";
 
     quint64 grandVectorBytes = 0;
     quint64 grandApproxHashPayloadBytes = 0;
@@ -6136,6 +6012,22 @@ std::vector<IndexSummary> IndexController::indexSummaries() const
     std::vector<IndexSummary> summaries;
     SavedIndexInfoProvider savedIndexInfoProvider;
 
+    const auto displayNameForDevice = [](const DeviceIndex& device) {
+        for (const QString& candidate : {
+                device.primaryMountPoint,
+                device.label,
+                device.devNode,
+                device.deviceId
+        }) {
+            const QString trimmed = candidate.trimmed();
+            if (!trimmed.isEmpty()) {
+                return trimmed;
+            }
+        }
+
+        return QString();
+    };
+
     {
         std::shared_lock lock(indexMutex_);
 
@@ -6155,24 +6047,10 @@ std::vector<IndexSummary> IndexController::indexSummaries() const
                 deletedRecordCount += std::popcount(bits);
             }
 
-            QString displayName = device.primaryMountPoint.trimmed();
-
-            if (displayName.isEmpty()) {
-                displayName = device.label.trimmed();
-            }
-
-            if (displayName.isEmpty()) {
-                displayName = device.devNode.trimmed();
-            }
-
-            if (displayName.isEmpty()) {
-                displayName = device.deviceId.trimmed();
-            }
-
             summaries.push_back(IndexSummary{
                 .indexId = device.indexId,
                 .deviceId = device.deviceId,
-                .displayName = displayName,
+                .displayName = displayNameForDevice(device),
                 .label = device.label,
                 .devNode = device.devNode,
                 .fsType = device.fsType,
@@ -6192,6 +6070,34 @@ std::vector<IndexSummary> IndexController::indexSummaries() const
         }
 
         savedIndexInfoProvider = savedIndexInfoProvider_;
+    }
+
+    for (const auto& [requestId, scan] : pendingScans_) {
+        Q_UNUSED(requestId);
+
+        const DeviceIndex& device = *scan.build.device;
+        const auto existing = std::ranges::find(
+            summaries,
+            device.deviceId,
+            &IndexSummary::deviceId
+        );
+
+        if (existing != summaries.end()) {
+            existing->scanning = true;
+            continue;
+        }
+
+        summaries.push_back(IndexSummary{
+            .deviceId = device.deviceId,
+            .displayName = displayNameForDevice(device),
+            .label = device.label,
+            .devNode = device.devNode,
+            .fsType = device.fsType,
+            .recordCount = scan.building
+                ? scan.recordCount
+                : static_cast<qsizetype>(device.fileRecords.size()),
+            .scanning = true,
+        });
     }
 
     for (IndexSummary& summary : summaries) {
@@ -7994,6 +7900,7 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
     std::size_t debugRefinementChecks = 0;
     std::size_t debugDevicesSearched = 0;
 
+    std::shared_lock lookupLock(lookupMutex_);
     std::shared_lock lock(indexMutex_);
 
     /*
@@ -8612,6 +8519,7 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
         *diagnostics = {};
     }
 
+    std::shared_lock lookupLock(lookupMutex_);
     std::shared_lock lock(indexMutex_);
 
     RegexSearchResult searchResult;
@@ -9543,138 +9451,6 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
     return results;
 }
 
-void IndexController::resolveParentPointersByRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: resolveParentPointersByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: resolveParentPointersByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.resolveParentPointers();
-}
-
-void IndexController::buildLowercaseStringPoolByRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildLowercaseStringPoolByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildLowercaseStringPoolByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildLowercaseStringPool();
-}
-
-void IndexController::sortByNameAscendingParallelByRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: sortByNameAscendingParallelByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: sortByNameAscendingParallelByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.sortByNameAscendingParallel();
-}
-
-void IndexController::buildTrigramIndexParallelByRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildTrigramIndexParallelByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildTrigramIndexParallelByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildTrigramIndexParallel();
-}
-
-void IndexController::buildBigramIndexParallelByRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildBigramIndexParallelByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildBigramIndexParallelByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildBigramIndexParallel();
-}
-
-void IndexController::buildExtensionIndexByRequestId(quint32 requestId) {
-    const ForegroundWriteLock lock(*this);
-
-    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
-    if (existingIndexIdIt == indexIdByRequestId_.end()) {
-        std::cerr << "IndexController: buildExtensionIndexByRequestId: No device index for requestId=" << requestId << "\n";
-        return;
-    }
-
-    const quint64 existingIndexId = existingIndexIdIt->second;
-
-    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
-    if (existingDeviceIndexIt == indexByIndexId_.end()) {
-        std::cerr << "IndexController: buildExtensionIndexByRequestId: No device index for indexId=" << existingIndexId
-                  << " requestId=" << requestId << "\n";
-        return;
-    }
-
-    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
-    deviceIndex.buildExtensionIndex();
-}
-
 void IndexController::DeviceIndex::ensureHiddenRecordBits() const
 {
     const std::lock_guard guard(hiddenRecordBitsMutex);
@@ -9744,6 +9520,7 @@ void IndexController::removeHiddenRecords(std::vector<RecordHandle>& handles) co
         return;
     }
 
+    std::shared_lock lookupLock(lookupMutex_);
     std::shared_lock lock(indexMutex_);
 
     for (const auto& [indexId, device] : indexByIndexId_) {

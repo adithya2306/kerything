@@ -83,6 +83,9 @@ namespace {
 AppController::AppController(QApplication& app, QObject* parent)
     : QObject(parent),
       app_(app) {
+    // See runIndexJob().
+    indexThreadPool_.setMaxThreadCount(1);
+
     // Create the IPC/single-instance manager and make this controller its parent
     // so Qt cleans it up automatically with the controller.
     instanceServer_ = new SingleInstanceServer(QStringLiteral("kerything.single_instance_server"), this);
@@ -131,6 +134,8 @@ AppController::AppController(QApplication& app, QObject* parent)
 
 AppController::~AppController()
 {
+    indexThreadPool_.clear();
+
     for (const auto& window : windows_) {
         if (window) {
             window->cancelPendingSearch();
@@ -242,12 +247,14 @@ bool AppController::start() {
                 }
 
                 // Any in-flight daemon requests are no longer valid after disconnect.
+                // Scans that are already building have all their data.
                 for (const quint32 requestId : scanRequestDeviceIds_.keys()) {
-                    indexController_->removeDeviceByRequestId(requestId);
+                    if (!indexController_->isScanBuilding(requestId)) {
+                        takeTrackedScanDeviceId(requestId);
+                        discardScan(requestId);
+                    }
                 }
 
-                scanRequestDeviceIds_.clear();
-                activeScanDeviceIds_.clear();
                 manualRefreshKnownDeviceRequestIds_.clear();
 
                 // Update UI: backend not available
@@ -293,7 +300,7 @@ bool AppController::start() {
                     mounts = blockDevice->mounts;
                 }
 
-                indexController_->addDevice(
+                indexController_->beginScan(
                     deviceId,
                     devNode,
                     fsType,
@@ -458,65 +465,26 @@ bool AppController::start() {
                               << "\n";
 
                     takeTrackedScanDeviceId(requestId, deviceId);
-                    indexController_->removeDeviceByRequestId(requestId);
+                    discardScan(requestId);
                     requestRefreshAllWindows();
                     return;
                 }
 
-                // Build lowercase string pool
-                indexController_->buildLowercaseStringPoolByRequestId(requestId);
+                const std::optional<IndexController::IndexBuild> build =
+                    indexController_->takeScanForBuilding(requestId);
+                if (!build) {
+                    return;
+                }
 
-                // Sort by name ascending
-                indexController_->sortByNameAscendingParallelByRequestId(requestId);
-
-                // Resolve parent pointers
-                indexController_->resolveParentPointersByRequestId(requestId);
-
-                // Build trigram index
-                indexController_->buildTrigramIndexParallelByRequestId(requestId);
-
-                // Build bigram index
-                indexController_->buildBigramIndexParallelByRequestId(requestId);
-
-                // Build extension index
-                indexController_->buildExtensionIndexByRequestId(requestId);
-
-                // Mark ready
-                indexController_->setReadyState(requestId, true);
-
-                // Mark device indexed in preferences so we persist the lastIndexedAt
-                if (deviceIdMatches) {
-                    preferences_.markDeviceIndexed(deviceId);
-                    addLiveUpdateIndexedDevice(deviceId);
-
-                    if (!liveUpdatesEnabledForDevice(deviceId)) {
-                        markIndexLiveUpdatesNotContinuous(
-                            deviceId,
-                            IndexStaleReason::LiveUpdatesDisabled
-                        );
+                runIndexJob(
+                    [indexController = indexController_, build = *build]() {
+                        IndexController::buildScannedIndex(*build.device);
+                        return indexController->publishIndex(build);
+                    },
+                    [this, requestId, deviceId, deviceIdMatches](bool published) {
+                        onScannedIndexBuilt(requestId, deviceId, deviceIdMatches, published);
                     }
-                }
-
-                // Update indexed device runtime state again after scan completion,
-                // to help keep state consistent if preferences changed during the scan
-                if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
-                    updateIndexedDeviceRuntimeState(*blockDevice);
-                }
-
-                takeTrackedScanDeviceId(requestId, deviceId);
-
-                // Clean up the requestId as the scan has completed successfully
-                indexController_->removeRequestId(requestId);
-
-                if (deviceIdMatches) {
-                    markIndexDirtyForDevice(deviceId);
-                    saveDirtyIndexesNow();
-                }
-
-                updateOpenPreferencesDialog();
-                Q_EMIT indexesChanged();
-
-                requestRefreshAllWindows();
+                );
             });
 
     connect(daemonClient_, &DaemonClient::scanCancelled,
@@ -531,9 +499,8 @@ bool AppController::start() {
 
                 takeTrackedScanDeviceId(requestId, deviceId);
 
-                // Clean up the requestId and any device associated with it,
-                // as the scan was cancelled.
-                indexController_->removeDeviceByRequestId(requestId);
+                // Drop the partial scan. Any previous index stays in use.
+                discardScan(requestId);
 
                 requestRefreshAllWindows();
             });
@@ -547,9 +514,8 @@ bool AppController::start() {
                           << " " << errorText.toStdString()
                           << "\n";
 
-                // Clean up the requestId and any device associated with it,
-                // as the scan failed.
-                indexController_->removeDeviceByRequestId(requestId);
+                // Drop the partial scan. Any previous index stays in use.
+                discardScan(requestId);
 
                 requestRefreshAllWindows();
             });
@@ -724,96 +690,161 @@ bool AppController::start() {
                 Q_UNUSED(mountPoint);
 #endif
 
-                if (!indexController_) {
+                if (!indexController_ || quittingExplicitly_) {
                     return;
                 }
 
-                const IndexController::LiveUpdateApplyResult result =
-                    indexController_->applyLiveUpdateOperations(deviceId, operations);
+                runIndexJob(
+                    [indexController = indexController_, deviceId, operations]() {
+                        LiveUpdateJobResult job;
+                        job.applied = indexController->applyLiveUpdateOperations(deviceId, operations);
 
-                const bool indexChanged =
-                    result.upserted > 0 ||
-                    result.deleted > 0 ||
-                    result.metadataChanged > 0;
+                        if (job.indexChanged() || job.indexHealthChanged()) {
+                            job.updateTimeChanged = indexController->markUpdatedByDeviceId(deviceId);
+                        }
 
-                const bool indexHealthChanged =
-                    result.needsRescan > 0 ||
-                    result.missingParent > 0 ||
-                    result.unsupported > 0;
-
-                if (indexChanged || indexHealthChanged) {
-                    if (indexController_->markUpdatedByDeviceId(deviceId)) {
-                        updateOpenPreferencesDialog();
-                        Q_EMIT indexesChanged();
+                        return job;
+                    },
+                    [this, deviceId](const LiveUpdateJobResult& job) {
+                        onLiveUpdatesApplied(deviceId, job);
                     }
-                }
-
-                if (indexChanged) {
-                    markIndexDirtyForDevice(deviceId);
-                }
-
-                if (result.upserted > 0 || result.deleted > 0) {
-                    scheduleLiveUpdateRefresh();
-                }
-                else if (result.metadataChanged > 0) {
-                    scheduleLiveMetadataRefresh();
-                }
-
-                if (indexHealthChanged) {
-                    markLiveUpdateFailure(deviceId);
-
-                    QString deviceText = deviceId;
-                    if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
-                        if (blockDevice->mounted && !blockDevice->primaryMountPoint.isEmpty()) {
-                            deviceText = blockDevice->primaryMountPoint;
-                        }
-                        else if (!blockDevice->label.isEmpty()) {
-                            deviceText = blockDevice->label;
-                        }
-                        else if (!blockDevice->devNode.isEmpty()) {
-                            deviceText = blockDevice->devNode;
-                        }
-                    }
-
-                    requestWindowStatusMessage(
-                        QStringLiteral("Index may be stale for %1: live update could not be applied safely")
-                            .arg(deviceText),
-                        10000
-                    );
-                }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-                if (result.metadataChanged > 0 ||
-                    result.upserted > 0 ||
-                    result.deleted > 0 ||
-                    result.needsRescan > 0 ||
-                    result.unsupported > 0 ||
-                    result.missingDevice > 0 ||
-                    result.missingInode > 0 ||
-                    result.missingParent > 0 ||
-                    result.missingEntry > 0 ||
-                    result.ignoredUnindexedNamespace > 0) {
-                    std::cout << "GUI: applied live update operation batch"
-                              << " deviceId=" << deviceId.toStdString()
-                              << " metadataChanged=" << result.metadataChanged
-                              << " upserted=" << result.upserted
-                              << " deleted=" << result.deleted
-                              << " needsRescan=" << result.needsRescan
-                              << " unsupported=" << result.unsupported
-                              << " missingDevice=" << result.missingDevice
-                              << " missingInode=" << result.missingInode
-                              << " missingParent=" << result.missingParent
-                              << " missingEntry=" << result.missingEntry
-                              << " ignoredUnindexedNamespace=" << result.ignoredUnindexedNamespace
-                              << "\n";
-                }
-#endif
+                );
             });
 
     // Primary instance opens its first window on startup.
     openNewWindow();
 
     return true;
+}
+
+void AppController::onScannedIndexBuilt(
+    quint32 requestId,
+    const QString& deviceId,
+    bool deviceIdMatches,
+    bool published
+) {
+    // The scan may have been cancelled while its index was being built.
+    const bool stillWanted = indexController_->discardScan(requestId);
+
+    if (stillWanted) {
+        takeTrackedScanDeviceId(requestId, deviceId);
+    }
+
+    // Mark device indexed in preferences so we persist the lastIndexedAt
+    if (published && stillWanted && deviceIdMatches) {
+        preferences_.markDeviceIndexed(deviceId);
+        addLiveUpdateIndexedDevice(deviceId);
+
+        if (!liveUpdatesEnabledForDevice(deviceId)) {
+            markIndexLiveUpdatesNotContinuous(
+                deviceId,
+                IndexStaleReason::LiveUpdatesDisabled
+            );
+        } else if (!isDaemonReady()) {
+            markIndexLiveUpdatesNotContinuous(
+                deviceId,
+                IndexStaleReason::DaemonDisconnected
+            );
+        }
+    }
+
+    if (published) {
+        // Mounts or preferences may have changed while the index was being built.
+        if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
+            updateIndexedDeviceRuntimeState(*blockDevice);
+        }
+
+        if (stillWanted && deviceIdMatches) {
+            markIndexDirtyForDevice(deviceId);
+            saveDirtyIndexesNow();
+        }
+    }
+
+    updateOpenPreferencesDialog();
+    Q_EMIT indexesChanged();
+
+    requestRefreshAllWindows();
+}
+
+void AppController::onLiveUpdatesApplied(const QString& deviceId, const LiveUpdateJobResult& job)
+{
+    const IndexController::LiveUpdateApplyResult& result = job.applied;
+    const bool indexChanged = job.indexChanged();
+    const bool indexHealthChanged = job.indexHealthChanged();
+
+    if (job.updateTimeChanged) {
+        updateOpenPreferencesDialog();
+        Q_EMIT indexesChanged();
+    }
+
+    if (indexChanged) {
+        markIndexDirtyForDevice(deviceId);
+    }
+
+    if (result.upserted > 0 || result.deleted > 0) {
+        scheduleLiveUpdateRefresh();
+    }
+    else if (result.metadataChanged > 0) {
+        scheduleLiveMetadataRefresh();
+    }
+
+    if (indexHealthChanged) {
+        markLiveUpdateFailure(deviceId);
+
+        QString deviceText = deviceId;
+        if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
+            if (blockDevice->mounted && !blockDevice->primaryMountPoint.isEmpty()) {
+                deviceText = blockDevice->primaryMountPoint;
+            }
+            else if (!blockDevice->label.isEmpty()) {
+                deviceText = blockDevice->label;
+            }
+            else if (!blockDevice->devNode.isEmpty()) {
+                deviceText = blockDevice->devNode;
+            }
+        }
+
+        requestWindowStatusMessage(
+            QStringLiteral("Index may be stale for %1: live update could not be applied safely")
+                .arg(deviceText),
+            10000
+        );
+    }
+
+#ifdef KERYTHING_ENABLE_LOGGING
+    if (result.metadataChanged > 0 ||
+        result.upserted > 0 ||
+        result.deleted > 0 ||
+        result.needsRescan > 0 ||
+        result.unsupported > 0 ||
+        result.missingDevice > 0 ||
+        result.missingInode > 0 ||
+        result.missingParent > 0 ||
+        result.missingEntry > 0 ||
+        result.ignoredUnindexedNamespace > 0) {
+        std::cout << "GUI: applied live update operation batch"
+                  << " deviceId=" << deviceId.toStdString()
+                  << " metadataChanged=" << result.metadataChanged
+                  << " upserted=" << result.upserted
+                  << " deleted=" << result.deleted
+                  << " needsRescan=" << result.needsRescan
+                  << " unsupported=" << result.unsupported
+                  << " missingDevice=" << result.missingDevice
+                  << " missingInode=" << result.missingInode
+                  << " missingParent=" << result.missingParent
+                  << " missingEntry=" << result.missingEntry
+                  << " ignoredUnindexedNamespace=" << result.ignoredUnindexedNamespace
+                  << "\n";
+    }
+#endif
+}
+
+void AppController::discardScan(quint32 requestId)
+{
+    if (indexController_->discardScan(requestId)) {
+        updateOpenPreferencesDialog();
+        Q_EMIT indexesChanged();
+    }
 }
 
 void AppController::setupTrayIcon()
@@ -1184,14 +1215,29 @@ void AppController::quitApplication()
         }
     }
 
+    for (const QString& deviceId : indexLoadCancellation_.keys()) {
+        cancelIndexLoad(deviceId);
+    }
+
+    continueQuitApplication();
+
+    if (quitAfterPendingIndexSaves_) {
+        showSavingBeforeQuitDialog();
+    }
+}
+
+void AppController::continueQuitApplication()
+{
+    // Finished scans and live updates still have to make it into the saved indexes.
+    if (pendingIndexJobs_ > 0) {
+        return;
+    }
+
     saveDirtyIndexesNow();
 
     if (savingIndexDeviceIds_.isEmpty()) {
         finishQuitApplication();
-        return;
     }
-
-    showSavingBeforeQuitDialog();
 }
 
 void AppController::finishQuitApplication()
@@ -1593,7 +1639,9 @@ void AppController::forgetIndex(const QString& deviceId)
     cancelActiveScansForDevice(deviceId, false);
     removeLiveUpdateIndexedDevice(deviceId);
 
-    if (!indexController_->removeDeviceByDeviceId(deviceId)) {
+    const bool loadCancelled = cancelIndexLoad(deviceId);
+
+    if (!indexController_->removeDeviceByDeviceId(deviceId) && !loadCancelled) {
         requestWindowStatusMessage(
             QStringLiteral("Index was already removed."),
             3000
@@ -2095,7 +2143,7 @@ void AppController::startAsyncIndexLoad(const QString& deviceId)
 {
     if (!indexPersistenceManager_ ||
         deviceId.isEmpty() ||
-        loadingIndexDeviceIds_.contains(deviceId)) {
+        indexLoadCancellation_.contains(deviceId)) {
         return;
     }
 
@@ -2103,74 +2151,77 @@ void AppController::startAsyncIndexLoad(const QString& deviceId)
         return;
     }
 
-    loadingIndexDeviceIds_.insert(deviceId);
-
-    auto* watcher = new QFutureWatcher<IndexLoadResult>(this);
-    indexLoadDeviceIdsByWatcher_.insert(watcher, deviceId);
-
-    connect(
-        watcher,
-        &QFutureWatcher<IndexLoadResult>::finished,
-        this,
-        &AppController::onAsyncIndexLoadFinished
-    );
-
-    IndexPersistenceManager* persistenceManager = indexPersistenceManager_;
-
-    watcher->setFuture(QtConcurrent::run([persistenceManager, deviceId]() {
-        IndexLoadResult result;
-        result.deviceId = deviceId;
-
-        QString errorText;
-        result.snapshot = persistenceManager->loadCoreSnapshot(deviceId, &errorText);
-        result.success = result.snapshot.has_value();
-        result.errorText = errorText;
-
-        return result;
-    }));
-}
-
-void AppController::onAsyncIndexLoadFinished()
-{
-    QObject* senderObject = sender();
-    if (!qobject_cast<QFutureWatcherBase*>(senderObject)) {
-        return;
-    }
-
-    auto* watcher = static_cast<QFutureWatcher<IndexLoadResult>*>(senderObject);
-
-    const QString trackedDeviceId = indexLoadDeviceIdsByWatcher_.take(watcher);
-    loadingIndexDeviceIds_.remove(trackedDeviceId);
-
-    IndexLoadResult result = watcher->result();
-    watcher->deleteLater();
-
-    if (!result.success || !result.snapshot) {
-#ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "GUI: failed to load saved index"
-                  << " deviceId=" << result.deviceId.toStdString()
-                  << " error=" << result.errorText.toStdString()
-                  << "\n";
-#endif
-        return;
-    }
+    IndexController::IndexBuild build;
+    indexLoadCancellation_.insert(deviceId, build.cancelled);
 
     const std::optional<IndexedDevicePreference> preference =
-        preferences_.indexedDevicePreference(result.deviceId);
+        preferences_.indexedDevicePreference(deviceId);
 
-    if (preference) {
-        result.snapshot->showOfflineResults = preference->showOfflineResults;
+    runIndexJob(
+        [
+            indexController = indexController_,
+            persistenceManager = indexPersistenceManager_,
+            deviceId,
+            preference,
+            build
+        ]() mutable {
+            if (*build.cancelled) {
+                return false;
+            }
+
+            QString errorText;
+            std::optional<IndexController::CoreSnapshot> snapshot =
+                persistenceManager->loadCoreSnapshot(deviceId, &errorText);
+
+            if (!snapshot) {
+#ifdef KERYTHING_ENABLE_LOGGING
+                std::cerr << "GUI: failed to load saved index"
+                          << " deviceId=" << deviceId.toStdString()
+                          << " error=" << errorText.toStdString()
+                          << "\n";
+#endif
+                return false;
+            }
+
+            if (preference) {
+                snapshot->showOfflineResults = preference->showOfflineResults;
+            }
+
+            build.device = IndexController::buildIndexFromSnapshot(std::move(*snapshot));
+            return build.device && indexController->publishIndex(build);
+        },
+        [this, deviceId, cancelled = build.cancelled](bool published) {
+            if (*cancelled) {
+                return;
+            }
+
+            indexLoadCancellation_.remove(deviceId);
+
+            if (published) {
+                onSavedIndexLoaded(deviceId);
+            }
+        }
+    );
+}
+
+bool AppController::cancelIndexLoad(const QString& deviceId)
+{
+    const std::shared_ptr<std::atomic_bool> cancelled = indexLoadCancellation_.take(deviceId);
+    if (!cancelled) {
+        return false;
     }
 
-    if (!indexController_->addDeviceFromCoreSnapshot(std::move(*result.snapshot))) {
-        return;
-    }
+    *cancelled = true;
+    return true;
+}
 
-    if (const std::optional<BlockDevice> blockDevice = knownDeviceById(result.deviceId)) {
+void AppController::onSavedIndexLoaded(const QString& deviceId)
+{
+    if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
         updateIndexedDeviceRuntimeState(*blockDevice);
     }
 
-    addLiveUpdateIndexedDevice(result.deviceId);
+    addLiveUpdateIndexedDevice(deviceId);
 
     updateOpenPreferencesDialog();
     Q_EMIT indexesChanged();
@@ -2293,7 +2344,7 @@ void AppController::onAsyncIndexSaveFinished()
     }
 
     if (quitAfterPendingIndexSaves_) {
-        if (savingIndexDeviceIds_.isEmpty()) {
+        if (savingIndexDeviceIds_.isEmpty() && pendingIndexJobs_ == 0) {
             finishQuitApplication();
         } else {
             updateSavingBeforeQuitDialog();
@@ -2727,17 +2778,18 @@ void AppController::cancelActiveScansForDevice(const QString& deviceId, bool rem
     }
 
     for (const quint32 requestId : requestIdsToCancel) {
-        if (daemonClient_) {
+        if (daemonClient_ && !indexController_->isScanBuilding(requestId)) {
             daemonClient_->cancelRequest(requestId);
         }
 
         takeTrackedScanDeviceId(requestId, deviceId);
-        indexController_->removeDeviceByRequestId(requestId);
+        discardScan(requestId);
     }
 
     activeScanDeviceIds_.remove(deviceId);
 
     if (removeDeviceIndex) {
+        cancelIndexLoad(deviceId);
         indexController_->removeDeviceByDeviceId(deviceId);
         removeLiveUpdateIndexedDevice(deviceId);
     }

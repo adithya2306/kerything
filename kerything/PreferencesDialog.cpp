@@ -332,7 +332,7 @@ namespace {
 
     QString statusTextForIndexSummary(const IndexSummary& summary, bool knownDevice)
     {
-        if (!summary.ready) {
+        if (!summary.ready || summary.scanning) {
             return QStringLiteral("Indexing");
         }
 
@@ -364,7 +364,7 @@ namespace {
 
     QString statusExplanationForIndexSummary(const IndexSummary& summary, bool knownDevice)
     {
-        if (!summary.ready) {
+        if (!summary.ready || summary.scanning) {
             return QStringLiteral("Kerything is currently building this index.");
         }
 
