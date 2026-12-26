@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <QDir>
@@ -2470,6 +2471,48 @@ public:
         std::optional<QString> errorText;
     };
 
+    /** @brief Lets the caller abandon a search started with runSearch(). */
+    struct SearchToken {
+        std::atomic_bool cancelled{false};
+    };
+
+    /** @brief Tells a running search to stop, and remembers whether it did. */
+    struct SearchInterrupt {
+        const SearchToken& token;
+        const std::atomic<int>& waitingWriters;
+        bool triggered = false;
+
+        [[nodiscard]] bool poll() noexcept
+        {
+            if (!triggered) {
+                triggered = token.cancelled.load(std::memory_order_relaxed) ||
+                            waitingWriters.load(std::memory_order_relaxed) > 0;
+            }
+
+            return triggered;
+        }
+    };
+
+    using ResultList = std::shared_ptr<const std::vector<RecordHandle>>;
+
+    struct SearchRequest {
+        std::string query;
+        SearchOptions options;
+        bool skipHidden = false;
+        int sortColumn = 0;
+        Qt::SortOrder sortOrder = Qt::AscendingOrder;
+
+        // When set, these results are sorted again instead of running the query.
+        ResultList resultsToSort;
+    };
+
+    struct SearchResult {
+        ResultList records;
+        std::optional<QString> errorText;
+        double searchSeconds = 0;
+        double sortSeconds = 0;
+    };
+
     struct LiveUpdateApplyResult {
         qsizetype metadataChanged = 0;
         qsizetype upserted = 0;
@@ -2536,12 +2579,25 @@ public:
     std::vector<RecordHandle> performTrigramSearch(
         const std::string& query,
         SearchOptions options,
-        SearchDiagnostics* diagnostics = nullptr
+        SearchDiagnostics* diagnostics = nullptr,
+        SearchInterrupt* interrupt = nullptr
     );
     RegexSearchResult performRegexSearchWithError(
         const std::string& query,
         SearchOptions options,
-        SearchDiagnostics* diagnostics = nullptr
+        SearchDiagnostics* diagnostics = nullptr,
+        SearchInterrupt* interrupt = nullptr
+    );
+
+    /**
+     * @brief Searches, filters and sorts in one step. Meant for worker threads.
+     *
+     * Steps aside when the UI thread needs to modify the index, and starts over
+     * afterwards. Returns nullopt if the token was cancelled.
+     */
+    [[nodiscard]] std::optional<SearchResult> runSearch(
+        const SearchRequest& request,
+        const SearchToken& token
     );
     [[nodiscard]] std::optional<QString> validateRegexSearchQuery(
         const std::string& query,
@@ -2616,7 +2672,7 @@ public:
     [[nodiscard]] std::size_t maxSearchResultCount() const;
 
     /**
-     * @brief LOCAL PATCH (skip hidden): removes results whose own name, or the
+     * @brief Removes results whose own name, or the
      * name of any parent directory, starts with '.'.
      */
     void removeHiddenRecords(std::vector<RecordHandle>& handles) const;
@@ -2708,9 +2764,28 @@ private:
         const LiveUpdateOperation& operation
     );
 
+    /**
+     * @brief Exclusive index lock for the UI thread.
+     *
+     * Interrupts running searches, so the UI waits for them only briefly.
+     */
+    class ForegroundWriteLock {
+    public:
+        explicit ForegroundWriteLock(IndexController& controller);
+        ~ForegroundWriteLock();
+
+        Q_DISABLE_COPY_MOVE(ForegroundWriteLock)
+
+    private:
+        IndexController& controller_;
+    };
+
+    void waitForForegroundWriters() const;
+
     quint64 nextIndexId_ = 1;
 
     mutable std::shared_mutex indexMutex_;
+    std::atomic<int> foregroundWriters_{0};
 
     // indexId -> in-memory index
     std::unordered_map<quint64, std::unique_ptr<DeviceIndex>> indexByIndexId_;

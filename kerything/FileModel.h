@@ -60,20 +60,15 @@ public:
     );
 
     /**
-     * @brief Updates the model with a new set of search results.
-     * @param newResults A vector of record handles pointing into the database.
+     * @brief Replaces the displayed results. Pass nullptr to show none.
      */
-    void setSearchResults(std::vector<IndexController::RecordHandle> newResults);
+    void setSearchResults(IndexController::ResultList newResults);
 
-    /**
-     * @brief Sorts the given results using the model's reusable scratch buffers,
-     * then replaces the current model contents with one model reset.
-     */
-    void setSortedSearchResults(
-        std::vector<IndexController::RecordHandle> newResults,
-        int column,
-        Qt::SortOrder order = Qt::AscendingOrder
-    );
+    /** @brief The displayed results, in display order. Never null. */
+    [[nodiscard]] const IndexController::ResultList& searchResults() const noexcept
+    {
+        return searchResults_;
+    }
 
     /**
      * @brief Notifies the view that the data in the specified rows has changed.
@@ -89,21 +84,13 @@ public:
     void notifyRowsDataChanged(int firstRow, int lastRow);
 
     /**
-     * @brief Releases reusable sort scratch buffers retained for large result sets.
-     *
-     * Useful after rescans or device removals, where the maximum possible result
-     * count may have permanently decreased.
-     */
-    void trimSortScratch();
-
-    /**
      * @brief Returns debug memory statistics for currently retained model buffers.
      */
     [[nodiscard]] QString memoryStatsText() const;
 
     /**
-     * @brief Sorts the search results based on the specified column and order.
-     * Uses C++17 parallel algorithms (TBB) for high performance on large datasets.
+     * @brief Emits sortRequested(). Sorting runs in the background, and the
+     * sorted results arrive through setSearchResults().
      */
     void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override;
 
@@ -174,12 +161,18 @@ public:
      */
     QMimeData *mimeData(const QModelIndexList &indexes) const override;
 
+Q_SIGNALS:
+    void sortRequested(int column, Qt::SortOrder order);
+
 private:
-    void trimSearchResultsOverCapacity();
+    [[nodiscard]] const std::vector<IndexController::RecordHandle>& rows() const noexcept
+    {
+        return *searchResults_;
+    }
 
     AppController* controller_ = nullptr;
-    std::vector<IndexController::RecordHandle> searchResults_;
-    IndexController::SortScratch sortScratch_;
+    IndexController::ResultList searchResults_ =
+        std::make_shared<const std::vector<IndexController::RecordHandle>>();
     QStringList searchHighlightTerms_;
     bool searchHighlightTermsEnabled_ = true;
     bool searchHighlightMatchCase_ = false;

@@ -3237,9 +3237,30 @@ IndexController::IndexController(QObject* parent)
 {
 }
 
+IndexController::ForegroundWriteLock::ForegroundWriteLock(IndexController& controller)
+    : controller_(controller)
+{
+    controller_.foregroundWriters_.fetch_add(1);
+    controller_.indexMutex_.lock();
+}
+
+IndexController::ForegroundWriteLock::~ForegroundWriteLock()
+{
+    controller_.indexMutex_.unlock();
+    controller_.foregroundWriters_.fetch_sub(1);
+    controller_.foregroundWriters_.notify_all();
+}
+
+void IndexController::waitForForegroundWriters() const
+{
+    while (const int waiting = foregroundWriters_.load()) {
+        foregroundWriters_.wait(waiting);
+    }
+}
+
 void IndexController::setSavedIndexInfoProvider(SavedIndexInfoProvider provider)
 {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
     savedIndexInfoProvider_ = std::move(provider);
 }
 
@@ -3379,7 +3400,7 @@ quint64 IndexController::addDevice(
     const std::vector<BlockDeviceMountInfo>& mounts,
     quint32 requestId
 ) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     // Check whether devNode is valid
     if (devNode.isEmpty()) {
@@ -3497,7 +3518,7 @@ void IndexController::removeDeviceByIndexId(quint64 indexId) {
     bool removed = false;
 
     {
-        std::unique_lock lock(indexMutex_);
+        const ForegroundWriteLock lock(*this);
         removed = removeDeviceByIndexIdUnlocked(indexId);
     }
 
@@ -3516,7 +3537,7 @@ bool IndexController::removeDeviceByDeviceId(const QString& deviceId)
     bool removed = false;
 
     {
-        std::unique_lock lock(indexMutex_);
+        const ForegroundWriteLock lock(*this);
 
         for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
             if (deviceIndex && deviceIndex->deviceId == deviceId) {
@@ -3587,7 +3608,7 @@ bool IndexController::removeDeviceByRequestId(quint32 requestId) {
     bool removed = false;
 
     {
-        std::unique_lock lock(indexMutex_);
+        const ForegroundWriteLock lock(*this);
 
         // Resolve the request to the device it belongs to.
         const auto requestIt = indexIdByRequestId_.find(requestId);
@@ -3612,7 +3633,7 @@ bool IndexController::removeDeviceByRequestId(quint32 requestId) {
 }
 
 void IndexController::appendDeviceFileRecordsByRequestId(const quint32 requestId, const std::vector<FileRecord> &records) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -3657,7 +3678,7 @@ void IndexController::appendDeviceFileRecordNamespacesByRequestId(
     const quint32 requestId,
     const std::vector<FileRecordNamespace>& namespaces)
 {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -3701,7 +3722,7 @@ void IndexController::appendDeviceFileRecordNamespacesByRequestId(
 }
 
 void IndexController::appendDeviceStringPoolByRequestId(const quint32 requestId, QByteArrayView stringPool) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -3795,7 +3816,7 @@ bool IndexController::validateScanSidecarsByRequestId(quint32 requestId, QString
 }
 
 bool IndexController::removeRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     return indexIdByRequestId_.erase(requestId) > 0;
 }
@@ -3812,7 +3833,7 @@ bool IndexController::updateDeviceRuntimeStateByDeviceId(
         return false;
     }
 
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
         if (!deviceIndex || deviceIndex->deviceId != deviceId) {
@@ -3895,7 +3916,7 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         return result;
     }
 
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     DeviceIndex* targetIndex = nullptr;
 
@@ -4725,7 +4746,7 @@ void IndexController::setReadyState(quint32 requestId, bool isReady) {
     bool shouldTrimAllocator = false;
 
     {
-        std::unique_lock lock(indexMutex_);
+        const ForegroundWriteLock lock(*this);
 
         const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
         if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -4774,7 +4795,7 @@ bool IndexController::setStaleReasonsByDeviceId(
         return false;
     }
 
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     bool changed = false;
 
@@ -4802,7 +4823,7 @@ bool IndexController::addStaleReasonByDeviceId(
         return false;
     }
 
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     bool changed = false;
 
@@ -4833,7 +4854,7 @@ bool IndexController::clearStaleReasonByDeviceId(
 
     using Underlying = std::underlying_type_t<IndexStaleReason>;
 
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     bool changed = false;
 
@@ -4874,7 +4895,7 @@ bool IndexController::markUpdatedByDeviceId(const QString& deviceId, qint64 upda
         updateTime = QDateTime::currentSecsSinceEpoch();
     }
 
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     bool changed = false;
 
@@ -4985,7 +5006,7 @@ bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
     std::unique_ptr<DeviceIndex> deviceIndex = std::make_unique<DeviceIndex>();
 
     {
-        std::unique_lock lock(indexMutex_);
+        const ForegroundWriteLock lock(*this);
 
         for (const auto& [existingIndexId, existingIndex] : indexByIndexId_) {
             if (existingIndex && existingIndex->deviceId == snapshot.deviceId) {
@@ -7961,7 +7982,8 @@ IndexController::ParsedSearchQuery IndexController::parseSearchQuery(
 std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch(
     const std::string& query,
     SearchOptions options,
-    SearchDiagnostics* diagnostics
+    SearchDiagnostics* diagnostics,
+    SearchInterrupt* interrupt
 ) {
     const auto searchStart = Clock::now();
 
@@ -8318,7 +8340,21 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
         return results;
     }
 
+    // Checking on every record would be measurable, so poll once per block.
+    uint32_t recordsSincePoll = 0;
+    const auto shouldStop = [&]() {
+        if (!interrupt || (++recordsSincePoll % 4096) != 0) {
+            return interrupt && interrupt->triggered;
+        }
+
+        return interrupt->poll();
+    };
+
     for (const auto& [indexId, indexPtr] : indexByIndexId_) {
+        if (interrupt && interrupt->poll()) {
+            break;
+        }
+
         if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
             continue;
         }
@@ -8407,6 +8443,10 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
          * records that survived candidate-source intersection.
          */
         auto resultCallback = [&](uint32_t recordIdx) {
+            if (shouldStop()) {
+                return;
+            }
+
             ++debugRefinementChecks;
 
             if (diagnostics) {
@@ -8570,7 +8610,8 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
 IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
     const std::string& query,
     SearchOptions options,
-    SearchDiagnostics* diagnostics
+    SearchDiagnostics* diagnostics,
+    SearchInterrupt* interrupt
 ) {
 #ifdef KERYTHING_ENABLE_LOGGING
     const auto regexSearchStart = Clock::now();
@@ -8722,7 +8763,8 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
                 performTrigramSearch(
                     fastPathQuery,
                     literalOptions,
-                    diagnostics
+                    diagnostics,
+                    interrupt
                 );
 
             return searchResult;
@@ -8797,8 +8839,22 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
               << "\n";
 #endif
 
+    // Checking on every record would be measurable, so poll once per block.
+    uint32_t recordsSincePoll = 0;
+    const auto shouldStop = [&]() {
+        if (!interrupt || (++recordsSincePoll % 4096) != 0) {
+            return interrupt && interrupt->triggered;
+        }
+
+        return interrupt->poll();
+    };
+
     for (const auto& [indexId, indexPtr] : indexByIndexId_) {
         Q_UNUSED(indexId);
+
+        if (interrupt && interrupt->poll()) {
+            break;
+        }
 
         if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
             continue;
@@ -8864,6 +8920,10 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
         }
 
         auto resultCallback = [&](uint32_t recordIdx) {
+            if (shouldStop()) {
+                return;
+            }
+
             if (diagnostics) {
                 ++diagnostics->refinementChecks;
             }
@@ -9002,6 +9062,80 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
 #endif
 
     return searchResult;
+}
+
+std::optional<IndexController::SearchResult> IndexController::runSearch(
+    const SearchRequest& request,
+    const SearchToken& token
+) {
+    const auto secondsSince = [](const Clock::time_point start) {
+        return std::chrono::duration<double>(Clock::now() - start).count();
+    };
+
+    SearchResult result;
+    std::vector<RecordHandle> records;
+
+    const auto searchStart = Clock::now();
+
+    if (request.resultsToSort) {
+        records = *request.resultsToSort;
+    } else {
+        for (;;) {
+            waitForForegroundWriters();
+
+            if (token.cancelled) {
+                return std::nullopt;
+            }
+
+            SearchInterrupt interrupt{token, foregroundWriters_};
+
+            if (request.options.useRegex) {
+                RegexSearchResult regexResult = performRegexSearchWithError(
+                    request.query,
+                    request.options,
+                    nullptr,
+                    &interrupt
+                );
+                records = std::move(regexResult.records);
+                result.errorText = std::move(regexResult.errorText);
+            } else {
+                records = performTrigramSearch(
+                    request.query,
+                    request.options,
+                    nullptr,
+                    &interrupt
+                );
+            }
+
+            if (!interrupt.triggered) {
+                break;
+            }
+        }
+
+        if (request.skipHidden && !token.cancelled) {
+            waitForForegroundWriters();
+            removeHiddenRecords(records);
+        }
+    }
+
+    result.searchSeconds = secondsSince(searchStart);
+
+    if (token.cancelled) {
+        return std::nullopt;
+    }
+
+    const auto sortStart = Clock::now();
+    waitForForegroundWriters();
+    result.records = std::make_shared<const std::vector<RecordHandle>>(
+        sortSearchResults(std::move(records), request.sortColumn, request.sortOrder)
+    );
+    result.sortSeconds = secondsSince(sortStart);
+
+    if (token.cancelled) {
+        return std::nullopt;
+    }
+
+    return result;
 }
 
 std::optional<QString> IndexController::validateRegexSearchQuery(
@@ -9419,7 +9553,7 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
 }
 
 void IndexController::resolveParentPointersByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -9441,7 +9575,7 @@ void IndexController::resolveParentPointersByRequestId(quint32 requestId) {
 }
 
 void IndexController::buildLowercaseStringPoolByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -9463,7 +9597,7 @@ void IndexController::buildLowercaseStringPoolByRequestId(quint32 requestId) {
 }
 
 void IndexController::sortByNameAscendingParallelByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -9485,7 +9619,7 @@ void IndexController::sortByNameAscendingParallelByRequestId(quint32 requestId) 
 }
 
 void IndexController::buildTrigramIndexParallelByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -9507,7 +9641,7 @@ void IndexController::buildTrigramIndexParallelByRequestId(quint32 requestId) {
 }
 
 void IndexController::buildBigramIndexParallelByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {
@@ -9529,7 +9663,7 @@ void IndexController::buildBigramIndexParallelByRequestId(quint32 requestId) {
 }
 
 void IndexController::buildExtensionIndexByRequestId(quint32 requestId) {
-    std::unique_lock lock(indexMutex_);
+    const ForegroundWriteLock lock(*this);
 
     const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
     if (existingIndexIdIt == indexIdByRequestId_.end()) {

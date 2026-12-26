@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QTimer>
 #include <QFutureWatcher>
+#include <QThreadPool>
 
 #include "DaemonClient.h"
 #include "DevicePreferenceChange.h"
@@ -36,6 +37,7 @@ class AppController final : public QObject {
 
 public:
     explicit AppController(QApplication& app, QObject* parent = nullptr);
+    ~AppController() override;
 
     bool start();
     void openNewWindow(MainWindow* sourceWindow = nullptr);
@@ -84,6 +86,7 @@ public:
     void setShowFiltersDropdown(bool enabled);
     void setShowPreviewPane(bool enabled);
     IndexController* indexController() const noexcept;
+    [[nodiscard]] QThreadPool* searchThreadPool() noexcept;
 
 Q_SIGNALS:
     void searchFiltersChanged();
@@ -100,7 +103,6 @@ private Q_SLOTS:
 
 private:
     void cleanupWindows();
-    void trimSortScratchAllWindows();
     void updateOpenPreferencesDialog();
     void setupTrayIcon();
     void updateTrayIcon();
@@ -219,6 +221,9 @@ private:
     QList<QPointer<MainWindow>> trayHiddenWindows_;
     bool quittingExplicitly_ = false;
     bool closeToTrayMessageShown_ = false;
+
+    // Destroyed first, so no worker outlives the controllers it uses.
+    QThreadPool searchThreadPool_;
 };
 
 #endif // KERYTHING_APPCONTROLLER_H

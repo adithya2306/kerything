@@ -31,6 +31,8 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QSettings>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QShortcut>
 #include <QSplitter>
 #include <QActionGroup>
@@ -896,6 +898,10 @@ MainWindow::MainWindow(
         resize(initialState->windowSize);
     }
 
+    connect(model_, &FileModel::sortRequested, this, [this](int column, Qt::SortOrder order) {
+        sortResults(column, order);
+    });
+
     // Connect search bar to our search logic
     searchDebounceTimer_.setSingleShot(true);
     searchDebounceTimer_.setTimerType(Qt::PreciseTimer);
@@ -949,6 +955,7 @@ MainWindow::MainWindow(
     upToTable->setContext(Qt::WidgetShortcut);
 
     auto focusTable = [this]() {
+        settlePendingSearch();
         tableView_->setFocus();
         if (tableView_->currentIndex().row() < 0 && model_->rowCount() > 0) {
             tableView_->setCurrentIndex(model_->index(0, 0));
@@ -1541,6 +1548,11 @@ MainWindow::MainWindow(
     }
 }
 
+MainWindow::~MainWindow()
+{
+    cancelPendingSearch();
+}
+
 QString MainWindow::effectiveSearchQuery(const QString& text) const
 {
     QString query = text;
@@ -1607,6 +1619,8 @@ void MainWindow::scheduleSearch(const QString& text)
     }
 
     // Prevent actions on results belonging to the previous query.
+    cancelPendingSearch();
+    shownSearch_.reset();
     model_->setSearchResults({});
 
     if (previewPane_) {
@@ -1622,6 +1636,7 @@ void MainWindow::updateSearch(const QString &text) {
 
     // Explicit searches, such as filter changes, replace pending typing searches.
     searchDebounceTimer_.stop();
+    cancelPendingSearch();
 
     if (hideEmptySearchResults(text)) {
         liveStructuralRefreshDirty_ = false;
@@ -1629,6 +1644,7 @@ void MainWindow::updateSearch(const QString &text) {
 
         model_->setSearchHighlightTerms(
             {}, false, matchCaseEnabled_, matchWholeWordEnabled_, regexEnabled_);
+        shownSearch_.reset();
         model_->setSearchResults({});
 
         if (previewPane_) {
@@ -1647,127 +1663,201 @@ void MainWindow::updateSearch(const QString &text) {
     liveStructuralRefreshDirty_ = false;
     liveMetadataRefreshDirty_ = false;
 
-    if (model_) {
-        const QString regexHighlightPattern = regexEnabled_
-            ? regexHighlightPatternForSearchText(
-                text,
-                controller_ ? controller_->searchFilters() : std::vector<SearchFilterPreference>{}
-            )
-            : QString();
+    const QString regexHighlightPattern = regexEnabled_
+        ? regexHighlightPatternForSearchText(
+            text,
+            controller_ ? controller_->searchFilters() : std::vector<SearchFilterPreference>{}
+        )
+        : QString();
 
-        const QStringList highlightTerms =
-            regexEnabled_
-                ? (regexHighlightPattern.isEmpty()
-                    ? QStringList{}
-                    : QStringList{ regexHighlightPattern })
-                : highlightTermsForSearchText(text);
+    const QStringList highlightTerms =
+        regexEnabled_
+            ? (regexHighlightPattern.isEmpty()
+                ? QStringList{}
+                : QStringList{ regexHighlightPattern })
+            : highlightTermsForSearchText(text);
 
-        model_->setSearchHighlightTerms(
-            highlightTerms,
-            controller_ && controller_->showHighlightedSearchTerms(),
-            matchCaseEnabled_,
-            matchWholeWordEnabled_,
-            regexEnabled_
-        );
+    startSearch(
+        IndexController::SearchRequest{
+            .query = effectiveSearchQuery(text).toStdString(),
+            .options = {
+                .matchCase = matchCaseEnabled_,
+                .matchWholeWord = matchWholeWordEnabled_ && !regexEnabled_,
+                .useRegex = regexEnabled_
+            },
+            .skipHidden = skipHiddenEnabled_,
+            .sortColumn = tableView_->horizontalHeader()->sortIndicatorSection(),
+            .sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder()
+        },
+        highlightTerms
+    );
+}
+
+void MainWindow::startSearch(
+    IndexController::SearchRequest request,
+    const QStringList& highlightTerms,
+    bool restoreSelection
+) {
+    cancelPendingSearch();
+
+    const auto token = std::make_shared<IndexController::SearchToken>();
+    IndexController* indexController = controller_->indexController();
+
+    PendingSearch& pending = pendingSearch_.emplace();
+    pending.token = token;
+    pending.request = std::move(request);
+    pending.highlightTerms = highlightTerms;
+    pending.restoreSelection = restoreSelection;
+    pending.elapsed.start();
+    pending.future = QtConcurrent::run(
+        controller_->searchThreadPool(),
+        [indexController, request = pending.request, token]() {
+            return indexController->runSearch(request, *token);
+        }
+    );
+
+    using Watcher = QFutureWatcher<std::optional<IndexController::SearchResult>>;
+    auto* watcher = new Watcher(this);
+
+    connect(watcher, &Watcher::finished, this, [this, watcher, token]() {
+        watcher->deleteLater();
+
+        if (pendingSearch_ && pendingSearch_->token == token) {
+            applyPendingSearch();
+        }
+    });
+    watcher->setFuture(pending.future);
+
+    static constexpr int SlowSearchMs = 250;
+    QTimer::singleShot(SlowSearchMs, this, [this, token]() {
+        if (pendingSearch_ && pendingSearch_->token == token) {
+            statusBar()->showMessage(
+                pendingSearch_->request.resultsToSort
+                    ? QStringLiteral("Sorting…")
+                    : QStringLiteral("Searching…")
+            );
+        }
+    });
+}
+
+void MainWindow::applyPendingSearch()
+{
+    const PendingSearch finished = std::move(*pendingSearch_);
+    pendingSearch_.reset();
+
+    const std::optional<IndexController::SearchResult> result = finished.future.result();
+    if (!result) {
+        return;
     }
 
-    auto start1 = std::chrono::steady_clock::now();
+    const IndexController::SearchRequest& request = finished.request;
+    const bool sortOnly = request.resultsToSort != nullptr;
 
     const std::vector<IndexController::RecordHandle> selectedHandles =
-        captureSelectedRecordHandles();
+        finished.restoreSelection
+            ? captureSelectedRecordHandles()
+            : std::vector<IndexController::RecordHandle>{};
     const std::optional<IndexController::RecordHandle> currentHandle =
         captureCurrentRecordHandle();
 
-    const QString effectiveQuery = effectiveSearchQuery(text);
-
-    std::vector<IndexController::RecordHandle> results;
-
-    if (regexEnabled_) {
-        const IndexController::SearchOptions regexOptions{
-            .matchCase = matchCaseEnabled_,
-            .matchWholeWord = false,
-            .useRegex = true
-        };
-
-        IndexController::RegexSearchResult regexResult =
-            controller_->indexController()->performRegexSearchWithError(
-                effectiveQuery.toStdString(),
-                regexOptions
-            );
-
-        if (regexResult.errorText) {
-            auto end1 = std::chrono::steady_clock::now();
-
-            if (model_) {
-                model_->setSearchHighlightTerms(
-                    {},
-                    false,
-                    matchCaseEnabled_,
-                    false,
-                    true
-                );
-            }
-
-            model_->setSortedSearchResults(
-                {},
-                tableView_->horizontalHeader()->sortIndicatorSection(),
-                tableView_->horizontalHeader()->sortIndicatorOrder()
-            );
-
-            restoreSelectedRecordHandles(selectedHandles, currentHandle);
-
-            std::chrono::duration<double> elapsed1 = end1 - start1;
-
-            statusBar()->showMessage(
-                QStringLiteral("Invalid regex: %1 (checked in %2s)")
-                    .arg(*regexResult.errorText)
-                    .arg(elapsed1.count(), 0, 'f', 4)
-            );
-
-            return;
-        }
-
-        results = std::move(regexResult.records);
-    } else {
-        results = controller_->indexController()->performTrigramSearch(
-            effectiveQuery.toStdString(),
-            IndexController::SearchOptions{
-                .matchCase = matchCaseEnabled_,
-                .matchWholeWord = matchWholeWordEnabled_,
-                .useRegex = false
-            }
+    if (!sortOnly) {
+        model_->setSearchHighlightTerms(
+            result->errorText ? QStringList{} : finished.highlightTerms,
+            !result->errorText && controller_->showHighlightedSearchTerms(),
+            request.options.matchCase,
+            request.options.matchWholeWord,
+            request.options.useRegex
         );
+        shownSearch_ = request;
     }
 
-    // LOCAL PATCH (skip hidden)
-    if (skipHiddenEnabled_) {
-        controller_->indexController()->removeHiddenRecords(results);
+    model_->setSearchResults(result->records);
+
+    if (finished.restoreSelection) {
+        restoreSelectedRecordHandles(selectedHandles, currentHandle);
     }
 
-    auto end1 = std::chrono::steady_clock::now();
+    if (result->errorText) {
+        statusBar()->showMessage(
+            QStringLiteral("Invalid regex: %1 (checked in %2s)")
+                .arg(*result->errorText)
+                .arg(result->searchSeconds, 0, 'f', 4)
+        );
+    } else {
+        statusBar()->showMessage(QString("%L1 objects found in %2s (search: %3s, sort: %4s)")
+            .arg(model_->rowCount())
+            .arg(result->searchSeconds + result->sortSeconds, 0, 'f', 4)
+            .arg(result->searchSeconds, 0, 'f', 4)
+            .arg(result->sortSeconds, 0, 'f', 4));
+    }
 
-    auto start2 = std::chrono::steady_clock::now();
-    const int sortCol = tableView_->horizontalHeader()->sortIndicatorSection();
-    const Qt::SortOrder sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder();
+    // Catch up with index changes that arrived meanwhile. Space out searches
+    // that are slower than the refresh rate instead of running them back to back.
+    if (liveStructuralRefreshDirty_ || liveMetadataRefreshDirty_) {
+        static constexpr qint64 SlowRefreshMs = 500;
+        const int delayMs = finished.elapsed.elapsed() > SlowRefreshMs
+            ? preferredLiveRefreshIntervalMs()
+            : 0;
+        QTimer::singleShot(delayMs, this, &MainWindow::refreshDirtyLiveUpdatesIfNeeded);
+    }
+}
 
-    model_->setSortedSearchResults(
-        std::move(results),
-        sortCol,
-        sortOrder
+void MainWindow::cancelPendingSearch()
+{
+    if (pendingSearch_) {
+        pendingSearch_->token->cancelled = true;
+        pendingSearch_.reset();
+    }
+}
+
+void MainWindow::settlePendingSearch()
+{
+    if (!pendingSearch_ || pendingSearch_->request.resultsToSort) {
+        return;
+    }
+
+    const auto sameQuery = [](
+        const IndexController::SearchRequest& lhs,
+        const IndexController::SearchRequest& rhs
+    ) {
+        return lhs.query == rhs.query &&
+               lhs.options.matchCase == rhs.options.matchCase &&
+               lhs.options.matchWholeWord == rhs.options.matchWholeWord &&
+               lhs.options.useRegex == rhs.options.useRegex &&
+               lhs.skipHidden == rhs.skipHidden;
+    };
+
+    if (shownSearch_ && sameQuery(*shownSearch_, pendingSearch_->request)) {
+        return;
+    }
+
+    pendingSearch_->future.waitForFinished();
+    applyPendingSearch();
+}
+
+void MainWindow::sortResults(int column, Qt::SortOrder order, bool restoreSelection)
+{
+    if (pendingSearch_ && !pendingSearch_->request.resultsToSort) {
+        IndexController::SearchRequest request = pendingSearch_->request;
+        request.sortColumn = column;
+        request.sortOrder = order;
+        startSearch(std::move(request), QStringList(pendingSearch_->highlightTerms));
+        return;
+    }
+
+    if (model_->rowCount() == 0) {
+        return;
+    }
+
+    startSearch(
+        IndexController::SearchRequest{
+            .sortColumn = column,
+            .sortOrder = order,
+            .resultsToSort = model_->searchResults()
+        },
+        {},
+        restoreSelection
     );
-    restoreSelectedRecordHandles(selectedHandles, currentHandle);
-    auto end2 = std::chrono::steady_clock::now();
-
-    std::chrono::duration<double> elapsed1 = end1 - start1;
-    std::chrono::duration<double> elapsed2 = end2 - start2;
-    std::chrono::duration<double> elapsed = end2 - start1;
-
-    // Update status bar
-    statusBar()->showMessage(QString("%L1 objects found in %2s (search: %3s, sort: %4s)")
-        .arg(model_->rowCount())
-        .arg(elapsed.count(), 0, 'f', 4)
-        .arg(elapsed1.count(), 0, 'f', 4)
-        .arg(elapsed2.count(), 0, 'f', 4));
 }
 
 void MainWindow::focusSearch()
@@ -1925,7 +2015,9 @@ void MainWindow::refresh() {
         return;
     }
 
-    if (shouldDeferLiveRefresh()) {
+    // A running search may already be missing this change. Refresh once it is
+    // done rather than restarting it, or a slow search might never finish.
+    if (pendingSearch_ || shouldDeferLiveRefresh()) {
         markLiveStructuralRefreshDirty();
         return;
     }
@@ -1938,7 +2030,7 @@ void MainWindow::refresh() {
 
 void MainWindow::refreshLiveMetadata()
 {
-    if (shouldDeferLiveRefresh()) {
+    if (pendingSearch_ || shouldDeferLiveRefresh()) {
         markLiveMetadataRefreshDirty();
         return;
     }
@@ -1954,16 +2046,10 @@ void MainWindow::refreshLiveMetadata()
 
     if (sortColumn == SearchResultColumn::Size ||
         sortColumn == SearchResultColumn::DateModified) {
-        const std::vector<IndexController::RecordHandle> selectedHandles =
-            captureSelectedRecordHandles();
-        const std::optional<IndexController::RecordHandle> currentHandle =
-            captureCurrentRecordHandle();
-
         // Metadata-only updates can affect Size and Modified Date ordering, but
         // they do not affect search membership. Re-sort the existing result set
         // instead of doing a full refresh/search.
-        model_->sort(sortColumn, sortOrder);
-        restoreSelectedRecordHandles(selectedHandles, currentHandle);
+        sortResults(sortColumn, sortOrder, true);
         return;
     }
 
@@ -2036,13 +2122,6 @@ void MainWindow::markLiveStructuralRefreshDirty()
 void MainWindow::markLiveMetadataRefreshDirty()
 {
     liveMetadataRefreshDirty_ = true;
-}
-
-void MainWindow::trimSortScratch()
-{
-    if (model_) {
-        model_->trimSortScratch();
-    }
 }
 
 void MainWindow::resetSearchStateAndFocus()
@@ -3896,6 +3975,8 @@ void MainWindow::openFile(const QModelIndex &index) {
 }
 
 void MainWindow::openSelectedFiles() {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }
@@ -3994,6 +4075,8 @@ void MainWindow::openSelectedFiles() {
 
 void MainWindow::openSelectedLocation()
 {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }
@@ -4034,6 +4117,8 @@ void MainWindow::openSelectedLocation()
 
 void MainWindow::copyFileNames()
 {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }
@@ -4065,6 +4150,8 @@ void MainWindow::copyFileNames()
 
 void MainWindow::copyPaths()
 {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }
@@ -4119,6 +4206,8 @@ void MainWindow::copyPaths()
 
 void MainWindow::copyPathsAsShellArguments()
 {
+    settlePendingSearch();
+
     if (!model_ || !tableView_ || !tableView_->selectionModel()) {
         return;
     }
@@ -4171,6 +4260,8 @@ void MainWindow::copyPathsAsShellArguments()
 
 void MainWindow::copyParentPaths()
 {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }
@@ -4214,6 +4305,8 @@ void MainWindow::copyParentPaths()
 
 void MainWindow::copyFiles()
 {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }
@@ -4257,6 +4350,8 @@ void MainWindow::copyFiles()
 
 void MainWindow::openTerminal()
 {
+    settlePendingSearch();
+
     if (!tableView_->selectionModel()) {
         return;
     }

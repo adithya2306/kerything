@@ -129,6 +129,15 @@ AppController::AppController(QApplication& app, QObject* parent)
             this, &AppController::onPrimaryRequestedCommand);
 }
 
+AppController::~AppController()
+{
+    for (const auto& window : windows_) {
+        if (window) {
+            window->cancelPendingSearch();
+        }
+    }
+}
+
 /**
  * Starts the main application controller.
  *
@@ -201,7 +210,6 @@ bool AppController::start() {
     connect(indexController_, &IndexController::deviceRemoved,
         this, [this](quint64 indexId) {
             Q_UNUSED(indexId);
-            trimSortScratchAllWindows();
             updateOpenPreferencesDialog();
             Q_EMIT indexesChanged();
             requestRefreshAllWindows();
@@ -241,8 +249,6 @@ bool AppController::start() {
                 scanRequestDeviceIds_.clear();
                 activeScanDeviceIds_.clear();
                 manualRefreshKnownDeviceRequestIds_.clear();
-
-                trimSortScratchAllWindows();
 
                 // Update UI: backend not available
                 requestRefreshAllWindows();
@@ -1511,8 +1517,6 @@ void AppController::refreshIndexes()
         return;
     }
 
-    trimSortScratchAllWindows();
-
     quint32 requestId = 0;
     if (!requestKnownDevices(&requestId)) {
         requestWindowStatusMessage(
@@ -1597,7 +1601,6 @@ void AppController::forgetIndex(const QString& deviceId)
         return;
     }
 
-    trimSortScratchAllWindows();
     updateOpenPreferencesDialog();
     Q_EMIT indexesChanged();
 
@@ -2034,6 +2037,10 @@ void AppController::setShowPreviewPane(bool enabled)
     }
 }
 
+QThreadPool* AppController::searchThreadPool() noexcept {
+    return &searchThreadPool_;
+}
+
 IndexController* AppController::indexController() const noexcept {
     return indexController_;
 }
@@ -2057,17 +2064,6 @@ void AppController::cleanupWindows() {
             it = windows_.erase(it);
         } else {
             ++it;
-        }
-    }
-}
-
-void AppController::trimSortScratchAllWindows()
-{
-    cleanupWindows();
-
-    for (auto& window : windows_) {
-        if (window) {
-            window->trimSortScratch();
         }
     }
 }

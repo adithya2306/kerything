@@ -12,6 +12,9 @@
 #include <QSize>
 #include <QtGlobal>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QFuture>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <string>
@@ -57,6 +60,7 @@ public:
         std::optional<NewWindowState> initialState = std::nullopt,
         QWidget* parent = nullptr
     );
+    ~MainWindow() override;
 
     /**
      * @brief Updates the current database and UI.
@@ -76,7 +80,7 @@ public:
     void refreshSearchHighlighting();
     void markLiveStructuralRefreshDirty();
     void markLiveMetadataRefreshDirty();
-    void trimSortScratch();
+    void cancelPendingSearch();
     void showTemporaryStatus(const QString& text, int timeoutMs);
     void setPreviewPaneVisible(bool visible);
     void updatePreview();
@@ -117,7 +121,7 @@ private Q_SLOTS:
     // void onTableViewportHovered();
 
     /**
-     * @brief Triggered when the search text changes. Performs a trigram search and updates the view.
+     * @brief Starts a search in the background. The view updates when it finishes.
      */
     void updateSearch(const QString &text);
 
@@ -194,6 +198,29 @@ private Q_SLOTS:
     void openTerminal();
 
 private:
+    struct PendingSearch {
+        std::shared_ptr<IndexController::SearchToken> token;
+        QFuture<std::optional<IndexController::SearchResult>> future;
+        IndexController::SearchRequest request;
+        QStringList highlightTerms;
+        QElapsedTimer elapsed;
+        bool restoreSelection = true;
+    };
+
+    void startSearch(
+        IndexController::SearchRequest request,
+        const QStringList& highlightTerms,
+        bool restoreSelection = true
+    );
+    void sortResults(int column, Qt::SortOrder order, bool restoreSelection = false);
+    void applyPendingSearch();
+
+    /**
+     * @brief Waits for the results of a changed query, so that keyboard actions
+     * cannot act on rows left over from the previous one.
+     */
+    void settlePendingSearch();
+
     void scheduleSearch(const QString& text);
     void updateWindowTitle(const QString& text);
     [[nodiscard]] QString effectiveSearchQuery(const QString& text) const;
@@ -279,6 +306,10 @@ private:
     QSplitter* mainSplitter_ = nullptr;
     PreviewPane* previewPane_ = nullptr;
     QTimer searchDebounceTimer_;
+    std::optional<PendingSearch> pendingSearch_;
+
+    // The query behind the displayed results; unset while none are shown.
+    std::optional<IndexController::SearchRequest> shownSearch_;
 
     QString activeSearchFilterId_;
     QString activeSearchFilterName_;
